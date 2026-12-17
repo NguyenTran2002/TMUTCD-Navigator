@@ -1,235 +1,339 @@
-"""Lossless-parse checks: pure functions over extracted text and boxes.
+"""Checks that prove a parse lossless: every character accounted for, every unit's text on its
+pages, ids unique, every Section covered or explained, every box on its page.
 
-The checks take plain strings, counters and rectangles - no PDF file and no
-PyMuPDF objects - so the same functions verify the whole manual and the tiny
-synthetic cases in the tests. A character is "accounted for" when it survives
-the recorded normalizations and is not a space: that is what gets compared,
-multiset-wise (counts only) for the lossless checks and order-wise for the
-substring checks.
+Pure functions over text and units: the caller reads the PDF and passes text in, with the
+normalization to apply (`pages.normalize_text`), so nothing here needs PyMuPDF.
 """
 
-from __future__ import annotations
-
+import re
 from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Protocol
 
-from tmutcd_navigator.parser.text import normalize_text
+from tmutcd_navigator.parser.accounting import PageLines
+from tmutcd_navigator.parser.units import Region, Unit
 
+type Normalize = Callable[[str], str]
 
-def normalized_non_space(s: str) -> str:
-    """normalize_text(s) with every whitespace character removed."""
-    return "".join(ch for ch in normalize_text(s) if not ch.isspace())
+# Check names, as the report shows them.
+PAGE_MODEL = "Page text = page model lines"
+ACCOUNTING = "Line accounting adds up"
+LOSSLESS = "Units lossless (text = claimed lines)"
+SUBSTRING = "Unit text in its claimed lines, in order"
+PAGE_ORDER = "Unit text in page text, PyMuPDF order"
+PDFTOTEXT = "pdftotext cross-check"
+UNIQUE_IDS = "Unique ids, sentences 1..n"
+BBOXES = "Boxes inside their pages"
 
+# Roles whose text no unit holds yet: figure and table text, figure notes.
+UNEXTRACTED_ROLES = ("unassigned", "break", "skipped")
 
-def multiset(s: str) -> Counter:
-    """The non-space characters of s, after the recorded normalizations."""
-    return Counter(normalized_non_space(s))
+# A box may stick out of its page by this much (points): PyMuPDF line boxes include the glyphs'
+# ascent and descent, which can reach past a page edge by a fraction of a point.
+BBOX_TOLERANCE = 0.5
 
-
-def counter_diff(a: Counter, b: Counter) -> tuple[Counter, Counter]:
-    """(a - b, b - a): each side's characters that the other lacks."""
-    return a - b, b - a
-
-
-def describe(counter: Counter, limit: int = 8) -> str:
-    """The counter's items as 'x'xa, 'y'xb, most common first."""
-    return ", ".join(f"{ch!r}x{n}" for ch, n in counter.most_common(limit))
-
-
-def fmt_page(page: int, label: str) -> str:
-    """A page number as the report prints it: 1-based, label in parentheses."""
-    return f"{page} ({label})"
+_SPACE = re.compile(r"\s")
 
 
-@dataclass
-class PageCheck:
-    """One page's accounting: the page's own text vs the sum of its lines."""
-
-    page: int  # 1-based
-    label: str
-    only_own: Counter  # in the page's own text, in no line
-    only_lines: Counter  # in the page's lines, in no part of the page's own text
-
-    @property
-    def ok(self) -> bool:
-        return not self.only_own and not self.only_lines
-
-
-def check_page_text(
-    page: int, label: str, own_text: str, kept: list[str], removed: list[str] = ()
-) -> PageCheck:
-    """Check 1: every character on the page is accounted for by its lines.
-
-    ``own_text`` is the page's full text as PyMuPDF reads it; ``kept`` and
-    ``removed`` are the page model's line texts (the stripped
-    headers/footers in removed). Both sides are normalized and compared as
-    non-space character multisets.
-    """
-    own = multiset(own_text)
-    lines = sum((multiset(t) for t in (*kept, *removed)), start=Counter())
-    a, b = counter_diff(own, lines)
-    return PageCheck(page, label, a, b)
-
-
-def check_role_accounting(
-    kept: list[str], by_role: dict[str, list[str]]
-) -> tuple[Counter, Counter]:
-    """The self-check of the line roles: the kept lines partition exactly.
-
-    ``by_role`` maps each role to the kept lines that carry it; the two
-    multisets differ only when a line has two roles or none.
-    """
-    all_kept = sum((multiset(t) for t in kept), start=Counter())
-    all_roles = sum((multiset(t) for lines in by_role.values() for t in lines), start=Counter())
-    return counter_diff(all_kept, all_roles)
-
-
-@dataclass(frozen=True)
-class UnitLine:
-    """A line claimed by a unit: its full text and its live text, with the
-    paragraph number already removed from both (number lines only)."""
-
-    full: str
-    live: str
+def _same(text: str) -> str:
+    return text
 
 
 @dataclass
-class UnitCheck:
-    """One unit's losslessness against the lines it claimed.
+class Finding:
+    """One failure (or informational item) of a check."""
 
-    ``only_text``/``only_lines`` are the check-1b multiset difference: the
-    unit's text plus its struck fragments vs the claimed lines' characters
-    (number removed). ``not_substring`` are the pages where the unit's text
-    is not a contiguous run of the claimed lines' characters in reading
-    order. ``not_in_own`` is informational: the pages where the unit's text
-    is not even a substring of the page's whole text (figure labels between
-    the lines interleave in PyMuPDF's reading order).
-    """
-
-    unit_id: str
-    only_text: Counter = field(default_factory=Counter)
-    only_lines: Counter = field(default_factory=Counter)
-    not_substring: list[int] = field(default_factory=list)
-    first_gap: tuple[int, str, str] | None = None  # (page, line char, expected char)
-    not_in_own: list[int] = field(default_factory=list)
-
-    @property
-    def ok(self) -> bool:
-        return not (self.only_text or self.only_lines or self.not_substring or self.first_gap)
+    check: str
+    page: int | None  # 1-based PDF page, when the finding is about one page
+    subject: str  # a unit or Section id, or ""
+    detail: str
 
 
-def check_unit_text(
-    unit_id: str,
-    unit_text: str,
-    struck: list[str],
-    pages: list[tuple[int, list[UnitLine]]],
-    own_texts: dict[int, str] | None = None,
-) -> UnitCheck:
-    """Check 1b and 3: the unit's text is exactly its claimed lines' live text.
-
-    ``pages`` are the unit's claimed lines per page (1-based page number,
-    lines in reading order). The unit's text - plus its struck fragments,
-    which sit on the lines but out of the text - is compared to the lines'
-    characters as a multiset, and the live characters are walked in order:
-    the text must be a contiguous run of them on every page.
-    """
-    check = UnitCheck(unit_id)
-    left = multiset(unit_text) + sum((multiset(f) for f in struck), start=Counter())
-    right = sum((multiset(line.full) for _page, lines in pages for line in lines), start=Counter())
-    check.only_text, check.only_lines = counter_diff(left, right)
-
-    # The order check: the text is the lines' live characters in reading
-    # order; the greedy walk consumes it. A character the walk skips on a
-    # page breaks the contiguity of that page's run.
-    t = normalized_non_space(unit_text)
-    ti = 0
-    matched: dict[int, list[str]] = {}
-    for page_no, lines in pages:
-        page_matched: list[str] = []
-        matched[page_no] = page_matched
-        live_chars = "".join(normalized_non_space(line.live) for line in lines)
-        for ch in live_chars:
-            if ti < len(t) and ch == t[ti]:
-                ti += 1
-                page_matched.append(ch)
-            elif check.first_gap is None:
-                check.first_gap = (page_no, ch, t[ti] if ti < len(t) else "<end>")
-        run = "".join(page_matched)
-        if live_chars and run and run not in live_chars:
-            check.not_substring.append(page_no)
-    for page_no, page_matched in matched.items():
-        own = (own_texts or {}).get(page_no)
-        if own is None or not page_matched:
-            continue
-        if "".join(page_matched) not in normalized_non_space(own):
-            check.not_in_own.append(page_no)
-    return check
+def chars(text: str, normalize: Normalize = _same) -> Counter[str]:
+    """The multiset of non-space characters of `text`, after `normalize`."""
+    return Counter(_SPACE.sub("", normalize(text)))
 
 
-def check_bboxes(
-    unit_id: str, spans: list[dict], page_rects: dict[int, tuple[float, float]]
-) -> list[str]:
-    """Findings for every span that is not inside its page (0 <= x0 <= x1 <= width,
-    0 <= y0 <= y1 == height in PDF points)."""
-    out: list[str] = []
-    for sp in spans:
-        rect = page_rects.get(sp["page"])
-        x0, y0, x1, y1 = sp["bbox"]
-        if rect is None:
-            out.append(f"{unit_id}: span on unknown page {sp['page']}")
-            continue
-        w, h = rect
-        if not (0 <= x0 <= x1 <= w and 0 <= y0 <= y1 <= h):
-            out.append(
-                f"{unit_id}: bbox ({x0:.1f}, {y0:.1f})-({x1:.1f}, {y1:.1f}) "
-                f"outside page {sp['page']} ({w:.0f}x{h:.0f})"
+def squeeze(text: str, normalize: Normalize = _same) -> str:
+    """`text` normalized, with every whitespace character removed."""
+    return _SPACE.sub("", normalize(text))
+
+
+def describe(missing: Counter[str], extra: Counter[str], limit: int = 8) -> str:
+    """A short account of a character difference: what is missing, what is extra."""
+    parts = []
+    for name, diff in (("missing", missing), ("extra", extra)):
+        if diff:
+            top = ", ".join(f"{c!r} x{n}" for c, n in diff.most_common(limit))
+            more = len(diff) - limit
+            parts.append(
+                f"{name} {sum(diff.values())}: {top}" + (f" (+{more} more)" if more > 0 else "")
             )
+    return "; ".join(parts)
+
+
+def _diff(page: int | None, check: str, subject: str, want: Counter, got: Counter, what: str):
+    missing, extra = want - got, got - want
+    if not missing and not extra:
+        return []
+    return [Finding(check, page, subject, f"{what}: {describe(missing, extra)}")]
+
+
+def check_page_model(acc: PageLines, page_text: str, normalize: Normalize = _same) -> list[Finding]:
+    """The page's own text (PyMuPDF) holds exactly the characters of its body and furniture
+    lines."""
+    lines = chars("".join(acc.lines + acc.removed), normalize)
+    return _diff(acc.page, PAGE_MODEL, "", chars(page_text, normalize), lines, "lines vs page text")
+
+
+def check_accounting(acc: PageLines, normalize: Normalize = _same) -> list[Finding]:
+    """The pieces of a page hold exactly the characters of its lines: every line is accounted
+    for, once."""
+    want: Counter[str] = Counter()
+    for line in acc.lines + acc.removed:
+        want += chars(line, normalize)
+    got: Counter[str] = Counter()
+    for piece in acc.pieces:
+        got += chars(piece.text, normalize)
+    return _diff(acc.page, ACCOUNTING, "", want, got, "pieces vs lines")
+
+
+def claimed(pages: Iterable[PageLines]) -> dict[str, list[tuple[int, str, str]]]:
+    """For each unit id, its paragraph pieces in reading order as (page, text, live text)."""
+    out: dict[str, list[tuple[int, str, str]]] = {}
+    for acc in pages:
+        for piece in acc.pieces:
+            if piece.role == "paragraph" and piece.unit is not None:
+                out.setdefault(piece.unit, []).append((acc.page, piece.text, piece.live))
     return out
 
 
-def duplicate_ids(ids: list[str]) -> list[str]:
-    """The ids that occur more than once, sorted, one entry per id."""
-    counts = Counter(ids)
-    return sorted(i for i, n in counts.items() if n > 1)
+def unit_chars(unit: Unit, normalize: Normalize = _same) -> Counter[str]:
+    """Every character a unit holds: its live text and its struck fragments."""
+    total = chars(unit.text, normalize)
+    for fragment in unit.struck:
+        total += chars(fragment, normalize)
+    return total
 
 
-def number_gaps(numbers: list[int]) -> list[int]:
-    """The paragraph numbers missing from 1..max(numbers); empty for no units."""
-    if not numbers:
-        return []
-    have = set(numbers)
-    return [n for n in range(1, max(have) + 1) if n not in have]
+def check_lossless(
+    units: Sequence[Unit], pages: Iterable[PageLines], normalize: Normalize = _same
+) -> list[Finding]:
+    """Each unit holds exactly the characters of the lines it claimed (less the paragraph
+    number): nothing lost, nothing invented."""
+    by_unit = claimed(pages)
+    findings: list[Finding] = []
+    for unit in units:
+        pieces = by_unit.get(unit.id)
+        page = unit.pdf_pages[0] if unit.pdf_pages else None
+        if not pieces:
+            findings.append(Finding(LOSSLESS, page, unit.id, "claimed no lines"))
+            continue
+        want: Counter[str] = Counter()
+        for _, text, _ in pieces:
+            want += chars(text, normalize)
+        findings += _diff(page, LOSSLESS, unit.id, want, unit_chars(unit, normalize), "unit")
+    return findings
 
 
-def pdftotext_tolerance(page_chars: int) -> int:
-    """How many differing characters a page may have in the cross-check.
+def check_substrings(
+    units: Sequence[Unit], pages: Iterable[PageLines], normalize: Normalize = _same
+) -> list[Finding]:
+    """Each unit's live text is one contiguous run of the live text of its claimed lines."""
+    by_unit = claimed(pages)
+    findings = []
+    for unit in units:
+        source = "".join(squeeze(live, normalize) for _, _, live in by_unit.get(unit.id, []))
+        text = squeeze(unit.text, normalize)
+        if text not in source:
+            page = unit.pdf_pages[0] if unit.pdf_pages else None
+            where = _first_difference(text, source)
+            findings.append(Finding(SUBSTRING, page, unit.id, where))
+    return findings
 
-    The two extractors differ at glyph level on a few dozen characters:
-    ligature boundaries, hidden white text, and duplicated figure layers that
-    poppler reads twice where PyMuPDF reads once. A page with a percent of
-    its characters unaccounted for is not that, so the tolerance is
-    max(10, 1% of the page's character count).
-    """
-    return max(10, page_chars // 100)
+
+def check_page_order(
+    units: Sequence[Unit], page_texts: dict[int, str], normalize: Normalize = _same
+) -> list[Finding]:
+    """Informational: each unit's text (each sentence, where text is struck) appears as one run
+    in its pages' text in PyMuPDF's own reading order. Figure labels printed between two lines
+    of a paragraph break the run without anything being wrong."""
+    findings = []
+    for unit in units:
+        source = "".join(squeeze(page_texts.get(p, ""), normalize) for p in unit.pdf_pages)
+        if unit.struck and unit.sentences:
+            texts = [s.text for s in unit.sentences if not s.struck]
+        else:
+            texts = [unit.text]
+        for text in texts:
+            text = squeeze(text, normalize)
+            if text not in source:
+                page = unit.pdf_pages[0] if unit.pdf_pages else None
+                findings.append(Finding(PAGE_ORDER, page, unit.id, _first_difference(text, source)))
+                break
+    return findings
+
+
+def _first_difference(text: str, source: str) -> str:
+    """Where `text` stops matching `source`: the longest prefix of it found there."""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if text[:mid] in source:
+            lo = mid
+        else:
+            hi = mid - 1
+    return f"matches {lo} of {len(text)} characters, then {text[lo : lo + 30]!r}"
+
+
+def check_unique_ids(units: Sequence[Unit]) -> list[Finding]:
+    """Unit ids are unique and each unit's sentences are numbered 1..n."""
+    findings = []
+    for uid, n in sorted(Counter(u.id for u in units).items()):
+        if n > 1:
+            findings.append(Finding(UNIQUE_IDS, None, uid, f"id used by {n} units"))
+    for unit in units:
+        if unit.sentences is None:
+            continue
+        numbers = [s.n for s in unit.sentences]
+        if numbers != list(range(1, len(numbers) + 1)):
+            page = unit.pdf_pages[0] if unit.pdf_pages else None
+            findings.append(Finding(UNIQUE_IDS, page, unit.id, f"sentence numbers {numbers}"))
+    return findings
+
+
+def check_bboxes(units: Sequence[Unit], sizes: dict[int, tuple[float, float]]) -> list[Finding]:
+    """Every paragraph and sentence box lies on one of its unit's pages, inside the page."""
+    findings = []
+    for unit in units:
+        regions: list[tuple[str, Region]] = [("paragraph", r) for r in unit.spans]
+        for s in unit.sentences or []:
+            regions += [(f"sentence {s.n}", r) for r in s.spans]
+        for what, region in regions:
+            problem = _box_problem(unit, region, sizes)
+            if problem:
+                findings.append(Finding(BBOXES, region.page, unit.id, f"{what} box {problem}"))
+    return findings
+
+
+def _box_problem(unit: Unit, region: Region, sizes: dict[int, tuple[float, float]]) -> str:
+    x0, y0, x1, y1 = region.bbox
+    box = f"({x0:.1f}, {y0:.1f}, {x1:.1f}, {y1:.1f})"
+    if region.page not in unit.pdf_pages:
+        return f"{box} on page {region.page}, not one of the unit's pages {unit.pdf_pages}"
+    if region.page not in sizes:
+        return f"{box} on page {region.page}, which has no known size"
+    width, height = sizes[region.page]
+    t = BBOX_TOLERANCE
+    if not (x0 <= x1 and y0 <= y1):
+        return f"{box} is inverted"
+    if x0 < -t or y0 < -t or x1 > width + t or y1 > height + t:
+        return f"{box} is outside the {width:g} x {height:g} page"
+    return ""
+
+
+class SectionLike(Protocol):
+    id: str
+    title: str
+    deleted: bool
 
 
 @dataclass
-class PopplerDiff:
-    """A page whose pdftotext text differs from PyMuPDF's beyond tolerance."""
+class EmptySection:
+    """A Section with no unit, and whether the manual deleted it."""
 
-    page: int  # 1-based
-    label: str
-    diff: int  # total characters differing on the two sides
-    only_own: Counter  # in PyMuPDF's text, not poppler's
-    only_poppler: Counter  # in poppler's text, not PyMuPDF's
+    id: str
+    title: str
+    deleted: bool
 
 
-def check_poppler(page: int, label: str, own_text: str, poppler_text: str) -> PopplerDiff | None:
-    """The cross-check of check 1: the page's text as poppler's pdftotext
-    reads it, normalized the same way. None when within tolerance."""
-    own, pop = multiset(own_text), multiset(poppler_text)
-    a, b = counter_diff(own, pop)
-    total = sum(a.values()) + sum(b.values())
-    if total <= pdftotext_tolerance(len(own)):
-        return None
-    return PopplerDiff(page, label, total, a, b)
+def empty_sections(sections: Sequence[SectionLike], units: Sequence[Unit]) -> list[EmptySection]:
+    """Sections that no unit belongs to, in document order. A Section counts as deleted when its
+    title is struck through or reads "DELETED"."""
+    found = {u.section for u in units}
+    return [
+        EmptySection(s.id, s.title, bool(s.deleted) or "DELETED" in s.title.upper())
+        for s in sections
+        if s.id not in found
+    ]
+
+
+@dataclass
+class NumberGap:
+    """A Section whose paragraph numbers do not run 1..n in order."""
+
+    section: str
+    numbers: list[int]
+    missing: list[int]
+    out_of_order: bool
+
+
+def number_gaps(units: Sequence[Unit]) -> list[NumberGap]:
+    """Sections whose paragraph numbers skip a number or run out of order, in document order."""
+    by_section: dict[str, list[int]] = {}
+    for unit in units:
+        if unit.kind == "paragraph" and unit.section and isinstance(unit.number, int):
+            by_section.setdefault(unit.section, []).append(unit.number)
+    gaps = []
+    for section, numbers in by_section.items():
+        missing = sorted(set(range(1, max(numbers) + 1)) - set(numbers))
+        out_of_order = numbers != sorted(numbers)
+        if missing or out_of_order:
+            gaps.append(NumberGap(section, numbers, missing, out_of_order))
+    return gaps
+
+
+def unextracted(acc: PageLines, normalize: Normalize = _same) -> dict[str, int]:
+    """Non-space characters on a page that no unit holds yet, by role."""
+    out = dict.fromkeys(UNEXTRACTED_ROLES, 0)
+    for piece in acc.pieces:
+        if piece.role in out:
+            out[piece.role] += len(squeeze(piece.text, normalize))
+    return out
+
+
+def split_pdftotext(output: str, count: int) -> list[str]:
+    """pdftotext's output for `count` pages, one string per page (it ends each page with a form
+    feed)."""
+    pages = output.split("\f")
+    if len(pages) != count + 1 or pages[-1].strip():
+        raise ValueError(f"pdftotext gave {len(pages) - 1} pages, expected {count}")
+    return pages[:count]
+
+
+@dataclass
+class TextComparison:
+    """PyMuPDF's text of a page against poppler's, with the explained differences set aside."""
+
+    page: int
+    only_pymupdf: Counter[str]  # unexplained
+    only_poppler: Counter[str]  # unexplained
+    explained: dict[str, int] = field(default_factory=dict)  # reason -> characters
+
+    @property
+    def beyond_tolerance(self) -> bool:
+        return bool(self.only_pymupdf or self.only_poppler)
+
+
+def compare_texts(
+    page: int,
+    pymupdf_text: Counter[str],
+    poppler_text: Counter[str],
+    pymupdf_extra: Sequence[tuple[str, Counter[str]]] = (),
+    poppler_extra: Sequence[tuple[str, Counter[str]]] = (),
+) -> TextComparison:
+    """Compare two character multisets of one page.
+
+    `pymupdf_extra` and `poppler_extra` are (reason, allowance) pairs, applied in order: up to its
+    allowance of each character, a difference on that side is explained by the reason.
+    """
+    only = {"pymupdf": pymupdf_text - poppler_text, "poppler": poppler_text - pymupdf_text}
+    explained: dict[str, int] = {}
+    for side, extras in (("pymupdf", pymupdf_extra), ("poppler", poppler_extra)):
+        for reason, allowance in extras:
+            taken = only[side] & allowance
+            if taken:
+                explained[reason] = explained.get(reason, 0) + sum(taken.values())
+                only[side] -= taken
+    return TextComparison(page, only["pymupdf"], only["poppler"], explained)

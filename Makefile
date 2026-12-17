@@ -24,8 +24,8 @@ check: lint test web-test web-build  ## Everything CI runs
 fetch-manual:  ## The pinned TMUTCD PDF to data/manual/, SHA-256 checked [FROM=path.pdf copies a local copy]
 	uv run tools/fetch_manual.py $(if $(FROM),--from "$(FROM)")
 
-parse:  ## Parse the manual into data/parsed/ and prove the parse is lossless (report.md)
-	uv run tools/parse_manual.py
+parse:  ## Parse the manual into data/parsed/ and prove it lossless (report.md) [PAGES=N-M]
+	uv run tools/parse_manual.py $(if $(PAGES),--pages $(PAGES))
 
 contract:  ## Regenerate web/src/api/contract.{schema.json,ts} from the Pydantic models
 	uv run tools/export_contract.py

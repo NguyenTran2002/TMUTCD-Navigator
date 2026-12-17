@@ -1,345 +1,270 @@
-"""Section structure of the manual: every Section's chapter, part and page range."""
+"""Section structure: every Section with its Chapter, Part and page range, from the PDF bookmarks.
+
+The bookmarks are the index, the printed headings are the authority: a bookmark only says roughly
+where a Section is, and its start page is the page that holds the Section's heading. A Section
+whose heading is printed but has no bookmark is still a Section.
+"""
 
 import re
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pymupdf
 
-from tmutcd_navigator.parser.pages import Line, Page, _is_blue, load_page, normalize_text
+from tmutcd_navigator.parser.pages import Line, Page, load_page, normalize_text
+
+# A Section id: chapter "2B", number "04", and an optional Texas suffix ("2B.43A"). The suffix is a
+# capital not followed by a lowercase letter, so the bookmark "Section 2H.11Reference Location
+# Signs" (no space before the title) reads as 2H.11.
+_ID = r"\d[A-Z]\.\d{2}(?:[A-Z](?![a-z]))?(?!\d)"
+
+# Section bookmarks: almost all are "Section 2B.04<tab>Title"; six in Chapter 2G lack "Section".
+_SECTION_BOOKMARK = re.compile(rf"(?:Section\s*)?(?P<id>{_ID})(?P<title>.*)", re.DOTALL)
+_PART_BOOKMARK = re.compile(r"Part\s+(?P<number>\d+)\b(?P<title>.*)", re.DOTALL)
+_CHAPTER_BOOKMARK = re.compile(r"CHAPTER\s+(?P<code>\d[A-Z])\.(?P<title>.*)", re.DOTALL)
+
+# Line starts in the plain page text that may be a Section heading, used to find candidate pages.
+_HEADING_CANDIDATE = re.compile(r"^[ \t]*Section[ \t\u00a0]+(\d[A-Z]\.\d{2})([A-Z]?)", re.MULTILINE)
+
+# Section headings are bold and start at the left edge of the body column (x 52.3-55.7); a
+# paragraph that opens with a reference such as "Section 2G.19 for the ..." starts at x >= 63.4,
+# and table notes such as "Section 2C.03." at x 60.
+HEADING_MAX_X = 58.0
+
+_WHITESPACE = re.compile(r"\s+")
+# A figure or table caption set just under a heading, in the same bold type as a wrapped title.
+_CAPTION = re.compile(r"\s*(?:Figure|Table) \d[A-Z]-\d+")
 
 
 @dataclass
 class Section:
-    """One numbered section (e.g. 2B.04) with the chapter and part it sits in."""
+    """One Section of the manual and the pages it spans."""
 
-    id: str
+    id: str  # "2B.04"
     title: str
-    chapter: str
+    chapter: str  # "2B"
     chapter_title: str
     part: int
     part_title: str
-    start_page: int  # 0-based index of the page carrying the "Section <id>" heading
-    end_page: int  # 0-based, inclusive; the next section's start page
-    deleted: bool = False  # the printed heading title is struck through
-    source: str = "bookmark"  # or "heading": minted from the printed heading, no bookmark
+    start_page: int  # 0-based index of the page that holds the heading
+    end_page: int  # 0-based, inclusive: the next Section's start page, or the last page
+    deleted: bool = False  # the printed title is struck through (Texas deleted the Section)
 
 
-# A bookmark title names a section when it starts with "Section <id>". The id may
-# carry a letter suffix (Texas insertions such as 2B.43A); the word boundary
-# after it keeps "Section 2B.040" and run-together titles ("Section 2H.11...")
-# from matching.
-# A letter suffix (2B.43A) counts only when no lower-case letter follows it: two bookmarks lack the
-# space after the id ("Section 2H.11Reference Location Signs"), and "R" there starts the title.
-SECTION_RE = re.compile(r"^Section (\d[A-Z]\.\d{2}(?:[A-Z](?![a-z]))?)(?![0-9])")
-_PART_RE = re.compile(r"^Part (\d+)\s*(.*)$")
-_CHAPTER_RE = re.compile(r"^CHAPTER (\d[A-Z])\.\s*(.*)$")
-
-# A few bookmarks are misplaced (2A.05, 2J.05 and 2J.06 point at the cover, and
-# 2C.19 to 2C.38 point one page past their heading). How far to search.
-_SEARCH_WINDOW = 25
-
-# Measured on the pinned manual (index 128 = PDF page 129, 131 = 132, and the
-# 4L pages 866-869; left- and right-hand pages agree):
-#   Section headings: "Section N X.NN ..." at x0 = 54.00 in 11.0-12.1 pt bold
-#   (the Texas letter-suffix sections, e.g. "Section 1A.04A", use 11.0 pt
-#   Verdana-Bold; no body line ever starts at x0 < 58), while body text is
-#   10.5-11.1 pt. One definition, shared with the paragraph walker, so every
-#   heading the structure scan finds is a line the walker stops at.
-HEADING_X0_MAX = 58.0
-HEADING_MIN_SIZE = 10.5
+@dataclass
+class _Chapter:
+    code: str
+    title: str
+    part: int
+    part_title: str
 
 
-def section_heading_id(line: Line) -> str | None:
-    """The Section id when ``line`` is a printed "Section <id> ..." heading line.
-
-    The heading sits in the margin column (x0 < 58), its first span is set at
-    or above the body size, and the line starts with the Section pattern. A
-    wrapped body line never satisfies the x0 test, so no text regex alone is
-    used.
-    """
-    if line.bbox[0] >= HEADING_X0_MAX or not line.spans:
-        return None
-    if line.spans[0].size < HEADING_MIN_SIZE:
-        return None
-    m = SECTION_RE.match(line.text)
-    return m.group(1) if m else None
+@dataclass
+class _Bookmark:
+    id: str
+    title: str
+    page: int  # 0-based, as the bookmark gives it
 
 
-def _clean(text: str) -> str:
-    """Normalize ligatures and collapse all whitespace runs to single spaces."""
-    return " ".join(normalize_text(text).split())
+def load_sections(doc: pymupdf.Document) -> list[Section]:
+    """Every Section in document order, located by the heading on its start page."""
+    chapters, bookmarks, (body_start, body_end) = _read_bookmarks(doc)
+    candidates = _candidate_pages(doc, body_start, body_end)
+    pages: dict[int, Page] = {}
 
+    def heading_y(index: int, section_id: str) -> float | None:
+        if not body_start <= index < body_end:
+            return None
+        if index not in pages:
+            pages[index] = load_page(doc, index)
+        return locate_heading(pages[index], section_id)
 
-def _is_heading_line(line: Line, section_id: str) -> bool:
-    text = normalize_text(line.text)
-    prefix = f"Section {section_id}"
-    return text.startswith(prefix) and len(text) > len(prefix) and text[len(prefix)] in " \t"
+    found: list[tuple[int, float, str, str]] = []  # (start page, heading y, id, title)
+    lower = body_start
+    for mark in bookmarks:
+        start, y = _resolve(mark, lower, candidates.get(mark.id, []), heading_y)
+        found.append((start, y, mark.id, mark.title))
+        lower = start
 
-
-def _heading_continuation(lines: list[Line], li: int) -> Line | None:
-    """The next line object when it is a continuation of the same visual line.
-
-    PyMuPDF reads a heading whose title is set as a separate run (the id-only
-    "Section 2G.06 " and the deleted 2I.04, whose struck title sits beside
-    the id) as two lines with the same y; the continuation is the next line
-    a hair's width lower in y and to the right in x.
-    """
-    if li + 1 >= len(lines):
-        return None
-    nxt = lines[li + 1]
-    if abs(nxt.bbox[1] - lines[li].bbox[1]) <= 1.0 and nxt.bbox[0] > lines[li].bbox[0]:
-        return nxt
-    return None
-
-
-def locate_heading(page: Page, section_id: str) -> float | None:
-    """Y of the "Section <id> ..." heading line on the page, or None."""
-    for line in page.lines:
-        if _is_heading_line(line, section_id):
-            return line.bbox[1]
-    return None
-
-
-def _heading_title(page: Page, section_id: str) -> str:
-    """The printed title of a section heading: the heading line's text after
-    the "Section <id>" prefix, continued on the next line when the heading
-    line carries only the id (2G.06 sets the title as a continuation run at
-    the same y)."""
-    for li, line in enumerate(page.lines):
-        if not _is_heading_line(line, section_id):
+    # Headings printed without a bookmark.
+    known = {mark.id for mark in bookmarks}
+    for section_id, indexes in candidates.items():
+        if section_id in known or section_id[:2] not in chapters:
             continue
-        m = SECTION_RE.match(line.text)
-        title = _clean(line.text[m.end() :]) if m else ""
-        if title:
-            return title
-        nxt = _heading_continuation(page.lines, li)
-        return _clean(nxt.text) if nxt else ""
-    return ""
+        for index in indexes:
+            y = heading_y(index, section_id)
+            if y is not None:
+                title = _heading_title(pages[index], section_id)
+                found.append((index, y, section_id, title))
+                break
 
-
-def heading_is_deleted(page: Page, section_id: str) -> bool:
-    """True when the printed title of a section heading is struck through.
-
-    A deleted section (2B.22, 2B.23) has its whole title crossed out, with a
-    blue "DELETED" marker beside it; the title in the bookmarks is kept as-is.
-    The blue marker is not part of the title, so it is excluded from the
-    check. Only the first heading line is looked at: an unwrapped live heading
-    (the underlined 2B.24) keeps its title on that line, and a wrapped deleted
-    heading (2B.69) has its whole first-line title struck as well. When the
-    heading line carries only the id (the deleted 2I.04, 2I.06, 2I.07, 2J.10
-    and 2J.11), the struck title is a continuation run at the same y, read as
-    the next line; the check then counts that line.
-    """
-    for li, line in enumerate(page.lines):
-        if not _is_heading_line(line, section_id):
-            continue
-        prefix = f"Section {section_id}"
-        i = len(prefix)
-        while i < len(line.text) and line.text[i] in " \t":
-            i += 1
-        targets: list[tuple[Line, int]] = [(line, i)]
-        if i >= len(line.text):  # id-only heading line: the title is on the continuation
-            nxt = _heading_continuation(page.lines, li)
-            if nxt is not None:
-                targets.append((nxt, 0))
-        struck = live = 0
-        for tline, off in targets:
-            pos = 0
-            for sp in tline.spans:
-                marker = (not sp.struck) and _is_blue(sp.color) and sp.text.strip() == "DELETED"
-                for ch in sp.text:
-                    if pos >= off and not ch.isspace() and not marker:
-                        if sp.struck:
-                            struck += 1
-                        else:
-                            live += 1
-                    pos += 1
-        return struck > 0 and live == 0
-    return False
-
-
-def _start_page(page, section_id, bookmark, prev_start, next_bookmark, last_page):
-    """Locate the heading for a section whose bookmark page may be misplaced.
-
-    Returns (start page, heading y). The heading sits on the bookmark's page for
-    almost every section; otherwise it is searched forward first, then back
-    towards the previous section's page. A bookmark before the previous
-    section's page (the cover-page bookmarks) is searched from that page, since
-    the heading must come after the previous section's.
-    """
-    y = locate_heading(page(bookmark), section_id)
-    if y is not None:
-        return bookmark, y
-    if prev_start is None:
-        # The first section has no previous page to fall back to; never search
-        # backwards into the front matter, where the printed table of contents
-        # lists every section heading as well.
-        candidates = range(bookmark + 1, min(last_page, bookmark + _SEARCH_WINDOW) + 1)
-    elif bookmark < prev_start:
-        upper = prev_start + _SEARCH_WINDOW
-        if next_bookmark > prev_start:
-            upper = min(upper, next_bookmark)
-        candidates = range(prev_start, min(last_page, upper) + 1)
-    else:
-        forward_stop = min(last_page, bookmark + _SEARCH_WINDOW)
-        if next_bookmark > bookmark:
-            forward_stop = min(forward_stop, next_bookmark)
-        candidates = list(range(bookmark + 1, forward_stop + 1))
-        candidates += list(range(max(prev_start, bookmark - _SEARCH_WINDOW), bookmark))
-    for index in candidates:
-        y = locate_heading(page(index), section_id)
-        if y is not None:
-            return index, y
-    fallback = bookmark if prev_start is None or bookmark >= prev_start else prev_start
-    return fallback, None
-
-
-def printed_headings(
-    doc: pymupdf.Document,
-    lo: int,
-    hi: int,
-    page_cache: dict[int, Page] | None = None,
-) -> list[tuple[int, float, str]]:
-    """(page index, y, section id) of every printed Section heading on pages
-    lo..hi (0-based, inclusive), in reading order.
-
-    The caller passes the body range (see :func:`load_sections`), which leaves
-    the printed table of contents (front matter) and the Known Errors appendix
-    (back matter) out: both list section headings that are not sections.
-    """
-    loaded: dict[int, Page] = dict(page_cache) if page_cache else {}
-    out: list[tuple[int, float, str]] = []
-    for index in range(lo, hi + 1):
-        if index not in loaded:
-            loaded[index] = load_page(doc, index)
-        for line in loaded[index].lines:
-            sid = section_heading_id(line)
-            if sid is not None:
-                out.append((index, line.bbox[1], sid))
-    if page_cache is not None:
-        page_cache.update(loaded)
-    return out
-
-
-def load_sections(
-    doc: pymupdf.Document, page_cache: dict[int, Page] | None = None
-) -> list[Section]:
-    """All sections in document order, with their page ranges.
-
-    Chapter and part come from the nearest preceding level-2 and level-1
-    bookmarks. Each section's start page is the page carrying its heading; the
-    end page is the next section's start page (inclusive). Sections without a
-    bookmark (the seven 2G sections 2G.01-2G.06 and 2G.21) are minted from
-    their printed heading, which carries their title; their chapter, part and
-    part title come from the bookmarked sections of the same chapter. All
-    sections are then sorted by (start page, heading y) and every end page is
-    the next section's start page. ``page_cache``, when given, is filled with
-    and read from so this walk and the extraction share loaded pages.
-    """
-    last_page = doc.page_count - 1
-
-    # (id, title, bookmark page, part, part title, chapter, chapter title)
-    parts: list[tuple[str, str, int, int, str, str, str]] = []
-    seen: set[str] = set()
-    part: int | None = None
-    part_title = chapter = chapter_title = ""
-    for level, title, page in doc.get_toc():
-        if level == 1:
-            m = _PART_RE.match(title)
-            part, part_title = (int(m.group(1)), _clean(m.group(2))) if m else (None, _clean(title))
-        elif level == 2:
-            m = _CHAPTER_RE.match(title)
-            chapter, chapter_title = (m.group(1), _clean(m.group(2))) if m else ("", "")
-        else:
-            m = SECTION_RE.match(title)
-            if m is None or m.group(1) in seen:  # a duplicate bookmark keeps the first
-                continue
-            seen.add(m.group(1))
-            chapter = chapter or m.group(1)[:2]
-            part = part if part is not None else int(m.group(1)[0])
-            parts.append(
-                (
-                    m.group(1),
-                    _clean(title[m.end() :]),
-                    max(0, min(page - 1, last_page)),
-                    part,
-                    part_title,
-                    chapter,
-                    chapter_title,
-                )
-            )
-
-    loaded: dict[int, Page] = dict(page_cache) if page_cache else {}
-
-    def page(index: int) -> Page:
-        if index not in loaded:
-            loaded[index] = load_page(doc, index)
-        return loaded[index]
-
-    starts: list[int] = []
-    ys: list[float | None] = []
-    prev_start: int | None = None
-    for i, (section_id, _title, bookmark, *_rest) in enumerate(parts):
-        next_bookmark = parts[i + 1][2] if i + 1 < len(parts) else last_page
-        start, y = _start_page(page, section_id, bookmark, prev_start, next_bookmark, last_page)
-        starts.append(start)
-        ys.append(y)
-        prev_start = start
-
-    # Printed Section headings with no bookmark mint a section of their own.
-    # The scan covers the body only: from the first bookmarked section's
-    # heading page to the last one's. The printed table of contents (front
-    # matter) and the Known Errors appendix (back matter) list section
-    # headings as well, and neither may mint a section.
-    minted: list[tuple[int, float, str, str]] = []  # (start, y, id, title)
-    if parts:
-        known = {p[0] for p in parts}
-        for index, y, section_id in printed_headings(doc, min(starts), max(starts), loaded):
-            if section_id in known:
-                continue
-            known.add(section_id)
-            minted.append((index, y, section_id, _heading_title(page(index), section_id)))
-
-    # Chapter and part context of the bookmarked sections, by chapter, for
-    # the minted ones.
-    by_chapter: dict[str, tuple[str, int, str]] = {}
-    for section_id, _title, _bookmark, part_n, part_t, chapter_c, chapter_tc in parts:
-        by_chapter.setdefault(chapter_c or section_id[:2], (chapter_tc, part_n, part_t))
-
-    all_ids = [p[0] for p in parts] + [m[2] for m in minted]
-    all_titles = [p[1] for p in parts] + [m[3] for m in minted]
-    all_starts = starts + [m[0] for m in minted]
-    all_ys: list[float | None] = ys + [m[1] for m in minted]
-
-    # Document order and (page, heading y) order agree once the start pages are
-    # corrected; the sort is the tie-breaker that keeps them that way.
-    order = sorted(
-        range(len(all_ids)),
-        key=lambda i: (all_starts[i], all_ys[i] if all_ys[i] is not None else float("inf"), i),
-    )
+    found.sort(key=lambda f: (f[0], f[1]))
+    last_page = len(doc) - 1
     sections: list[Section] = []
-    for rank, i in enumerate(order):
-        section_id = all_ids[i]
-        end = all_starts[order[rank + 1]] if rank + 1 < len(order) else last_page
-        if i < len(parts):
-            _id, _title, _bookmark, part_n, part_t, chapter_c, chapter_tc = parts[i]
-        else:
-            chapter_c = section_id[:2]
-            chapter_tc, part_n, part_t = by_chapter.get(chapter_c, ("", int(section_id[0]), ""))
+    for n, (start, _, section_id, title) in enumerate(found):
+        chapter = chapters[section_id[:2]]
+        end = found[n + 1][0] if n + 1 < len(found) else last_page
         sections.append(
             Section(
                 id=section_id,
-                title=all_titles[i],
-                chapter=chapter_c,
-                chapter_title=chapter_tc,
-                part=part_n,
-                part_title=part_t,
-                start_page=all_starts[i],
-                end_page=max(all_starts[i], end),
-                deleted=heading_is_deleted(page(all_starts[i]), section_id),
-                source="bookmark" if i < len(parts) else "heading",
+                title=title,
+                chapter=chapter.code,
+                chapter_title=chapter.title,
+                part=chapter.part,
+                part_title=chapter.part_title,
+                start_page=start,
+                end_page=max(end, start),
+                deleted=_title_struck(pages[start], section_id),
             )
         )
-    if page_cache is not None:
-        page_cache.update(loaded)
     return sections
+
+
+def locate_heading(page: Page, section_id: str) -> float | None:
+    """The top y of the "Section <id>" heading line on `page`, or None if it is not there."""
+    n = _heading_line(page, section_id)
+    return None if n is None else page.lines[n].bbox[1]
+
+
+def _heading_line(page: Page, section_id: str) -> int | None:
+    """Index in `page.lines` of the bold, left-aligned line that starts "Section <id>"."""
+    pattern = re.compile(rf"Section {re.escape(section_id)}(?=[ \t]|$)")
+    for n, line in enumerate(page.lines):
+        if line.bbox[0] > HEADING_MAX_X or not pattern.match(normalize_text(line.text).lstrip()):
+            continue
+        first = next((s for s in line.spans if s.text.strip()), None)
+        if first is not None and first.bold:
+            return n
+    return None
+
+
+def _clean(text: str) -> str:
+    """Normalize a title and collapse its whitespace."""
+    return _WHITESPACE.sub(" ", normalize_text(text)).strip()
+
+
+def _read_bookmarks(
+    doc: pymupdf.Document,
+) -> tuple[dict[str, _Chapter], list[_Bookmark], tuple[int, int]]:
+    """Chapters by code, Section bookmarks in order (first of any duplicate id), and the body pages.
+
+    The body runs from the first Part to the first top-level bookmark after the Parts (Appendix A),
+    so neither the table of contents nor Appendix B (which quotes Section headings) is searched.
+    """
+    chapters: dict[str, _Chapter] = {}
+    bookmarks: list[_Bookmark] = []
+    seen: set[str] = set()
+    part, part_title = 0, ""
+    body_start: int | None = None
+    body_end = len(doc)
+    for level, title, page in doc.get_toc(simple=True):
+        if level == 1:
+            match = _PART_BOOKMARK.match(title)
+            if match:
+                part, part_title = int(match["number"]), _clean(match["title"])
+                if body_start is None:
+                    body_start = page - 1
+            else:
+                part, part_title = 0, _clean(title)
+                if body_start is not None and body_end == len(doc):
+                    body_end = page - 1
+        elif level == 2:
+            match = _CHAPTER_BOOKMARK.match(title)
+            if match:
+                code = match["code"]
+                # A chapter outside a numbered Part takes its number from the chapter code.
+                number = part or int(code[0])
+                chapters[code] = _Chapter(
+                    code, _clean(match["title"]), number, part_title if part else ""
+                )
+        else:
+            match = _SECTION_BOOKMARK.fullmatch(title)
+            if match and match["id"] not in seen:
+                seen.add(match["id"])
+                bookmarks.append(_Bookmark(match["id"], _clean(match["title"]), page - 1))
+    if body_start is None:
+        raise ValueError("no Part bookmark: cannot tell where the body of the manual starts")
+    return chapters, bookmarks, (body_start, body_end)
+
+
+def _candidate_pages(doc: pymupdf.Document, start: int, end: int) -> dict[str, list[int]]:
+    """Pages where a line starts with "Section <id>", by id, from the plain text (fast filter)."""
+    pages: dict[str, list[int]] = defaultdict(list)
+    for index in range(start, end):
+        ids: set[str] = set()
+        for base, suffix in _HEADING_CANDIDATE.findall(doc[index].get_text("text")):
+            ids.add(base)
+            if suffix:
+                ids.add(base + suffix)
+        for section_id in ids:
+            pages[section_id].append(index)
+    return pages
+
+
+def _resolve(
+    mark: _Bookmark,
+    lower: int,
+    candidates: list[int],
+    heading_y: Callable[[int, str], float | None],
+) -> tuple[int, float]:
+    """The page and y of a bookmarked Section's heading, never before the previous Section's page.
+
+    Try the bookmark's page and the page after it, then every other page whose text has a line
+    starting with the heading, nearest first. A bookmark that points before the previous Section
+    is searched from the previous Section's page.
+    """
+    target = max(mark.page, lower)
+    tried: list[int] = []
+    for index in [target, target + 1, *sorted(candidates, key=lambda p: (abs(p - target), p))]:
+        if index < lower or index in tried:
+            continue
+        tried.append(index)
+        y = heading_y(index, mark.id)
+        if y is not None:
+            return index, y
+    raise ValueError(f"no heading for Section {mark.id} (bookmark page index {mark.page})")
+
+
+def _heading_title(page: Page, section_id: str) -> str:
+    """The title printed after "Section <id>", with lines on the same row or wrapped under it."""
+    head, *rest = _heading_lines(page, section_id)
+    parts = [normalize_text(head.text).lstrip()[len("Section ") + len(section_id) :]]
+    parts.extend(normalize_text(line.text) for line in rest)
+    return _clean(" ".join(parts))
+
+
+def _title_struck(page: Page, section_id: str) -> bool:
+    """Whether the heading's title is struck through, leaving at most a "DELETED" marker."""
+    lines = _heading_lines(page, section_id)
+    if not any(s.struck and s.text.strip() for line in lines for s in line.spans):
+        return False
+    live = " ".join(normalize_text(line.live_text) for line in lines).strip()
+    live = live.removeprefix(f"Section {section_id}").replace("DELETED", "")
+    return not any(ch.isalnum() for ch in live)
+
+
+def _heading_lines(page: Page, section_id: str) -> list[Line]:
+    """The heading line of a Section and the lines on the same row or wrapped under it."""
+    lines = page.lines
+    first = _heading_line(page, section_id)
+    assert first is not None
+    head = lines[first]
+    size = next(s.size for s in head.spans if s.text.strip())
+    found = [head]
+    bottom = head.bbox[3]
+    for line in lines[first + 1 :]:
+        same_row = abs(line.bbox[1] - head.bbox[1]) < 3.0
+        span = next((s for s in line.spans if s.text.strip()), None)
+        wrapped = (
+            span is not None
+            and span.bold
+            and abs(span.size - size) < 0.5
+            and line.bbox[0] > HEADING_MAX_X
+            and line.bbox[1] - bottom < size * 0.6
+        )
+        if not (same_row or wrapped) or _CAPTION.match(normalize_text(line.text)):
+            break
+        found.append(line)
+        bottom = max(bottom, line.bbox[3])
+    return found

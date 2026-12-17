@@ -39,7 +39,8 @@ class UnitStore:
         For a sentence id the unit's paragraph is returned with the matching
         sentence under the "sentence" key and the sentence id under "id".
         """
-        parsed = parse_id(raw_id)
+        # parse_id accepts only canonical ids; normalize what a model or a URL wrote first.
+        parsed = parse_id(normalize_id(raw_id) or "")
         if parsed is None:
             return None
         if parsed.kind in ("paragraph", "sentence"):

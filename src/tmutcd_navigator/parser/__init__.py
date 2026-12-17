@@ -1,1 +1,1 @@
-"""Offline parsing of the Texas MUTCD manual. PyMuPDF is AGPL and confined to this package."""
+"""Lossless parser for the TMUTCD PDF. PyMuPDF (AGPL) is imported only inside this package."""

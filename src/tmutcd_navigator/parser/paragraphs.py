@@ -1,695 +1,728 @@
-"""Numbered paragraphs of the manual as citable Units.
+"""Numbered paragraphs: every body paragraph of the manual as a citable unit.
 
-A paragraph starts with a two-digit number in its own left column (detected
-by the number column's x position and small font, never by a text regex
-alone, so a wrapped line that begins with a number such as "15 sign that it
-supplements" is not read as a new paragraph) and holds its lines until the
-next number, ptype heading, Section heading, caption or title line. It may
-hold an inner list (A., B., 1., 2.) and continues across page breaks.
+A paragraph starts at a two-digit number printed in its own column left of the text, found by its
+position and font (never by its text alone: wrapped lines can start with a number). It runs until
+the next paragraph number, Standard/Guidance/Option/Support heading, Section heading, figure or
+table caption, "Notes for Figure" title, or Part/Chapter title, and continues across page breaks.
+Only lines in the body text column at the body text size join it; any other line met on the way
+(a sign label, a table cell) is left out and reported as unassigned.
 """
 
+import difflib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pymupdf
 
-from tmutcd_navigator.parser.ids import figure_id, paragraph_id, table_id
+from tmutcd_navigator.parser.accounting import PageLines, Piece
+from tmutcd_navigator.parser.ids import paragraph_id
 from tmutcd_navigator.parser.pages import (
-    NORMALIZATIONS,
     Line,
     Page,
-    _is_blue,
+    is_blue,
+    is_struck,
     load_page,
     normalize_text,
 )
-from tmutcd_navigator.parser.sentences import split_sentences_with_offsets
-from tmutcd_navigator.parser.structure import (
-    Section,
-    locate_heading,
-    section_heading_id,
-)
-from tmutcd_navigator.parser.units import Unit
+from tmutcd_navigator.parser.sentences import find_refs, sentence_bounds
+from tmutcd_navigator.parser.structure import Section, locate_heading
+from tmutcd_navigator.parser.units import BBox, Flags, Region, Sentence, Unit
 
-# Measured on the pinned manual (index 128 = PDF page 129, 131 = 132, and the
-# 4L pages 866-869; left- and right-hand pages agree):
-#   number column: the "01" span sits at x0 = 54.00 in ~7 pt (6.8-7.1) Arial;
-#   body text column: wrapped lines start at x0 = 63.36, first-level list
-#   markers at 76.50, nested ones at 93.00 with their text at 117.00;
-#   body font size: 10.7-11.1 pt across the sampled pages;
-#   ptype headings: "Standard:" (bold) / "Guidance:" (italic) / "Option:" /
-#   "Support:" at x0 ~ 63.0 in 11 pt;
-#   Section headings: see structure.section_heading_id (the shared rule);
-#   figure/table captions: 12.0 pt bold (some centred, some left-aligned),
-#   while the Texas-inserted captions are 11.0 pt Verdana-Bold. A wrapped
-#   in-body line can start with "Figure N-" (e.g. "Figure 8C-3)."), so the
-#   caption test is size-or-Verdana, never x0-based.
-NUMBER_COLUMN_X0 = (50.0, 58.0)
-NUMBER_FONT_MAX = 9.0
-BODY_COLUMN_X0 = (60.0, 561.0)
-BODY_SIZE = (10.5, 11.5)
-PTYPE_X0 = (60.0, 65.0)
-BREAK_MIN_SIZE = 11.8
+# Measured by printing every line with its x0, font and size on index 128 (PDF page 129, Sections
+# 2B.04-2B.05), index 129 and the 4L.02 pages (index 866-869), then counting over the whole
+# manual. Odd and even pages share one layout (no mirroring): numbers sit at x 54.0 on both.
+#
+# Paragraph numbers: a span of exactly two digits in ArialMT at 6.8-7.2 pt, the first span of its
+# line, at x0 53-55 (6,589 in the manual, all at x0 <= 55.7).
+NUMBER_X = (52.0, 57.0)
+NUMBER_SIZE = (6.5, 7.5)
+NUMBER_FONT = re.compile(r"^Arial(?!.*Bold)", re.IGNORECASE)
+# Body text: continuation lines start at x 63.4, list markers at 76.5 / 93.0, list text at 94.5 /
+# 117.0, deeper list levels at 135.0 and 153.0; the text after a number starts at x 74.7-76.4.
+TEXT_X = (62.0, 160.0)
+TEXT_MAX_X1 = 565.0
+# Body text fonts; figure labels are set in Helvetica or Arial.
+BODY_FONT = re.compile(r"TimesNewRoman|Verdana")
+# PyMuPDF splits a few printed lines in two where the baseline shifts slightly: the second piece
+# starts where the first ends (gap 0-0.2 pt). A list marker and its text stand ~9 pt apart; a
+# printed space is ~2.75 pt wide at 11 pt.
+SAME_ROW_MAX_GAP = 1.0
+SPACE_MIN_GAP = 1.5
+# A line indented at least this far starts an inner list item when it opens with a marker.
+LIST_MIN_X = 70.0
+# Body text is Times New Roman at 10.7-11.3 pt, Texas text Verdana at 9.8-10.1 pt (the size of a
+# line is the size of its longest span); headings and captions are 11.6 pt or more.
+BODY_SIZE = (9.5, 11.5)
+# Standard/Guidance/Option/Support headings: alone on a line at x0 62-65 (4,336 in the manual).
+PTYPE_X = (60.0, 66.0)
+# Titles (Part, Chapter, subchapter, wrapped Section titles) are bold at 11.6 pt or more.
+TITLE_MIN_SIZE = 11.5
+# Two lines of one paragraph further apart than this (points, bottom to top) are separate runs.
+MAX_LINE_GAP = 6.0
+# A line counts as revised when a margin revision bar overlaps it by at least this much.
+REVISION_MIN_OVERLAP = 3.0
 
-_PTYPE_RE = re.compile(r"^(Standard|Guidance|Option|Support):$")
-_CAPTION_RE = re.compile(r"^(Table|Figure) \d[A-Z]-\d+")
-_BREAK_RE = re.compile(r"^(Notes for Figure|(PART|CHAPTER)\s)")
-_NUMBER_RE = re.compile(r"^(\d{2})\s*$")
-
-_REF_PATTERNS = (
-    ("figure", re.compile(r"\bFigure\s+(\d[A-Z]-\d+[A-Za-z]?)\b")),
-    ("table", re.compile(r"\bTable\s+(\d[A-Z]-\d+[A-Za-z]?)\b")),
-    ("section", re.compile(r"\bSection\s+(\d[A-Z]\.\d{2}[A-Za-z]?)\b")),
-)
-
-
-@dataclass(frozen=True)
-class LineRole:
-    """What a kept line's text became in the extraction.
-
-    ``role`` is one of ``paragraph`` (a body line of a unit, with its id),
-    ``number`` (the line carrying a paragraph's number, with that id),
-    ``ptype_heading``, ``section_heading``, ``break`` (a caption or title
-    line), ``unassigned`` (no paragraph took the line) or ``skipped`` (the
-    page is outside every parse range). ``unit_id`` is set only for the two
-    unit roles.
-    """
-
-    role: str
-    unit_id: str | None = None
-
-
-def _normalize_with_map(s: str) -> tuple[str, list[int]]:
-    """Apply every rule in NORMALIZATIONS, mapping each output char back to
-    the source index it came from (ligature expansions all map to the
-    ligature's own index)."""
-    text = s
-    mapping: list[int] = list(range(len(s)))
-    for _name, pattern, repl in NORMALIZATIONS:
-        rx = re.compile(pattern)
-        out: list[str] = []
-        new_map: list[int] = []
-        last = 0
-        for m in rx.finditer(text):
-            out.append(text[last : m.start()])
-            new_map.extend(mapping[last : m.start()])
-            repl_text = m.expand(repl)
-            out.append(repl_text)
-            new_map.extend([mapping[m.start()]] * len(repl_text))
-            last = m.end()
-        out.append(text[last:])
-        new_map.extend(mapping[last:])
-        text = "".join(out)
-        mapping = new_map
-    return text, mapping
-
-
-def _collapse(s: str, src_map: list[int]) -> tuple[str, list[int]]:
-    """Strip the ends and collapse whitespace runs to single spaces, keeping
-    the map from each output char to its index in ``s``. A space is emitted
-    only once a following non-space proves it is interior, so ends strip."""
-    out: list[str] = []
-    out_map: list[int] = []
-    pending: int | None = None
-    started = False
-    for i, ch in enumerate(s):
-        if ch.isspace():
-            if started and pending is None:
-                pending = i
-        else:
-            if pending is not None:
-                out.append(" ")
-                out_map.append(src_map[pending])
-                pending = None
-            out.append(ch)
-            out_map.append(src_map[i])
-            started = True
-    return "".join(out), out_map
-
-
-def _is_number_line(line: Line) -> int | None:
-    """The paragraph number of a number-column line, or None."""
-    if not (NUMBER_COLUMN_X0[0] <= line.bbox[0] <= NUMBER_COLUMN_X0[1]):
-        return None
-    if not line.spans or line.spans[0].size >= NUMBER_FONT_MAX:
-        return None
-    m = _NUMBER_RE.match(line.spans[0].text)
-    return int(m.group(1)) if m else None
-
-
-def _is_body_size(span) -> bool:
-    """A body font size: the Times body range, or the half-point-smaller
-    Verdana that Texas-specific paragraphs (and their ptype headings) are set
-    in (10.0-10.1 pt, e.g. 1A.04A)."""
-    return BODY_SIZE[0] <= span.size <= BODY_SIZE[1] or (
-        "Verdana" in span.font and 9.5 <= span.size < BODY_SIZE[0]
-    )
-
-
-def _is_ptype_heading(line: Line) -> str | None:
-    if not (PTYPE_X0[0] <= line.bbox[0] <= PTYPE_X0[1]):
-        return None
-    if not line.spans or not _is_body_size(line.spans[0]):
-        return None
-    m = _PTYPE_RE.match(" ".join(line.text.split()))
-    return m.group(1) if m else None
-
-
-def _is_break(line: Line) -> bool:
-    """A caption or title line: it ends any open paragraph without joining it.
-
-    Real captions are >= 11.9 pt or bold Verdana (the Texas-inserted ones are
-    10-11 pt Verdana-Bold); a sub-11.8 non-bold line that starts like a
-    caption is a wrapped body line (two 10 pt Verdana ones, on pages 231 and
-    266), so only bold Verdana counts below that size.
-    """
-    if not line.spans:
-        return False
-    t = " ".join(line.text.split())
-    if not (_BREAK_RE.match(t) or _CAPTION_RE.match(t)):
-        return False
-    sp = line.spans[0]
-    return sp.size >= BREAK_MIN_SIZE or (sp.bold and "Verdana" in sp.font)
-
-
-def _is_body_line(line: Line) -> bool:
-    """A line that joins an open paragraph: body column, body font size, and
-    not hidden white text (the invisible "May 2023" footer runs sit in the
-    text layer of many pages)."""
-    if not line.spans:
-        return False
-    if not (BODY_COLUMN_X0[0] <= line.bbox[0] <= BODY_COLUMN_X0[1]):
-        return False
-    if not _is_body_size(line.spans[0]):
-        return False
-    return not all(sp.color == 0xFFFFFF for sp in line.spans)
-
-
-def _non_space_at(s: str) -> int:
-    """Index of the first non-space character of ``s``, or -1."""
-    for i, ch in enumerate(s):
-        if not ch.isspace():
-            return i
-    return -1
+_PTYPE = re.compile(r"(Standard|Guidance|Option|Support):")
+_CAPTION = re.compile(r"(?:Table|Figure) \d[A-Z]-\d+[A-Z]?\.\s")
+_NOTES_TITLE = re.compile(r"Notes for Figure \d[A-Z]-\d+")
+_PART_OR_CHAPTER = re.compile(r"(?:PART|Part|CHAPTER) \d")
+_CHAPTER_TITLE = re.compile(r"CHAPTER \d[A-Z]\.")
+_NUMBER = re.compile(r"\s*(\d{2})\s*")
+_LIST_MARKER = re.compile(r"(?:[A-Za-z]|\d{1,3}[A-Z]?)\.(?:\s|$)|\([a-z0-9]{1,3}\)(?:\s|$)")
+# Characters at the end of a line that join the next line without a space.
+_JOIN_TIGHT = "-\u2013\u2014/"
+_TEXT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 
 @dataclass
-class _Piece:
-    """One line's contribution to a paragraph's text.
+class Unassigned:
+    """A line on a body page that no paragraph took, and why."""
 
-    ``tail`` is the raw line text after the number (for number lines);
-    ``base`` is where the tail starts in the raw line, so a tail offset plus
-    base is a raw character index; ``j_start``/``j_end`` are the tail's
-    offsets in the pre-normalization joined text.
+    page: int  # 1-based
+    bbox: BBox
+    text: str
+    reason: str
+
+
+@dataclass
+class Extraction:
+    """Paragraph units plus what the extraction left out or found suspicious."""
+
+    units: list[Unit]
+    unassigned: list[Unassigned]
+    skipped_pages: list[int]  # 1-based pages of figure notes ("Notes for Figure ..."), done later
+    empty_sections: list[str]  # Sections with a heading and no numbered paragraph
+    duplicates: list[str]  # paragraph ids printed twice in one Section (only the first is kept)
+    problems: list[str] = field(default_factory=list)
+    joins: list[str] = field(default_factory=list)  # paragraphs continued past a figure
+    lines: list[PageLines] = field(default_factory=list)  # what each line of each page became
+
+
+def extract_paragraphs(doc: pymupdf.Document, sections: list[Section]) -> list[Unit]:
+    """Every numbered paragraph of the manual, in document order."""
+    return extract_paragraphs_report(doc, sections).units
+
+
+def extract_paragraphs_report(
+    doc: pymupdf.Document, sections: list[Section], pages: range | None = None
+) -> Extraction:
+    """Every numbered paragraph, with the unassigned lines and anything else worth checking.
+
+    `pages` (0-based indexes) limits the walk to part of the body, for quick runs: it starts in
+    the Section open at its first page, with no paragraph type, and only Sections that start
+    inside it can be reported empty.
     """
-
-    page_index: int
-    tail: str
-    base: int
-    j_start: int
-    j_end: int
-    x0: float
-    y0: float
-    x1: float
-    y1: float
-    no_space_next: bool  # the line's live text ends in a hyphen or soft hyphen
-    chars: list | None  # live chars of the whole line: (char, x0, x1, color)
-    span_blue: bool
-    struck_frags: list  # the line's struck runs after the prefix: (anchor, text)
-
-
-def _kept_line_chars(page: Page) -> list | None:
-    """The live characters of the page's kept lines, in load_page order.
-
-    Each list aligns with the line's live text (struck characters removed).
-    Returns None when a line's spans lack char boxes; the caller then falls
-    back to unclipped line boxes and span-level colours.
-    """
-    out: list = []
-    for line in page.lines:
-        if any(sp.chars is None for sp in line.spans):
-            return None
-        chars = []
-        for sp in line.spans:
-            if sp.struck:
-                continue
-            for ch, cb in sp.chars:
-                chars.append((ch, cb[0], cb[2], sp.color))
-        out.append(chars)
-    return out
-
-
-def _tail_struck_frags(line: Line, base: int) -> list:
-    """The line's struck runs after the live prefix of length ``base``, in order.
-
-    Each run is ``(anchor, text)``: ``anchor`` is the number of live
-    characters before the run (a tail offset), ``text`` is the run normalized
-    and collapsed. A run of struck spaces carries no text and is dropped.
-    """
-    frags: list = []
-    live = 0
-    run = ""
-    anchor = 0
-    for sp in line.spans:
-        if sp.struck:
-            if not run:
-                anchor = max(0, live - base)
-            run += sp.text
-        else:
-            if run and any(not ch.isspace() for ch in run):
-                frags.append((anchor, " ".join(normalize_text(run).split())))
-            run = ""
-            live += len(sp.text)
-    if run and any(not ch.isspace() for ch in run):
-        frags.append((anchor, " ".join(normalize_text(run).split())))
-    return frags
-
-
-def stop_pages(doc: pymupdf.Document) -> list[int]:
-    """0-based pages of the non-section bookmarks (chapter title pages, part
-    dividers, the appendices). A section's parse range ends just before the
-    first of these inside it, which keeps the appendices and back matter out
-    of the extraction."""
-    pages = set()
-    last = doc.page_count - 1
-    for level, _title, page in doc.get_toc():
-        if level <= 2:
-            pages.add(max(0, min(page - 1, last)))
-    return sorted(pages)
-
-
-def section_parse_end(sec: Section, stops: list[int]) -> int:
-    """The last 0-based page to parse for a section (its end page, clamped)."""
-    end = sec.end_page
-    for p in stops:
-        if sec.start_page < p <= end:
-            return p - 1
-        if p > end:
-            break
-    return end
-
-
-def _refs(text: str) -> list[str]:
-    """Figure, table and section references found in the text, in order of
-    first appearance and de-duplicated."""
-    hits: list[tuple[int, str]] = []
-    for kind, rx in _REF_PATTERNS:
-        for m in rx.finditer(text):
-            num = m.group(1)
-            ref = (
-                figure_id(num)
-                if kind == "figure"
-                else table_id(num)
-                if kind == "table"
-                else f"section-{num}"
-            )
-            hits.append((m.start(), ref))
-    hits.sort()
-    out: list[str] = []
-    seen: set[str] = set()
-    for _pos, ref in hits:
-        if ref not in seen:
-            seen.add(ref)
-            out.append(ref)
-    return out
-
-
-def _clip_x0(p: _Piece, local: int) -> float:
-    """x0 of the sentence's first character on this line."""
-    if p.chars is None:
-        return p.x0
-    i = min(p.base + local, len(p.chars) - 1)
-    while 0 <= i < len(p.chars):
-        ch, cx0, cx1, _color = p.chars[i]
-        if not ch.isspace() and cx1 > cx0:
-            return cx0
-        i += 1
-    return p.x0
-
-
-def _clip_x1(p: _Piece, local: int) -> float:
-    """x1 of the sentence's last character on this line."""
-    if p.chars is None:
-        return p.x1
-    i = min(p.base + local, len(p.chars) - 1)
-    while 0 <= i < len(p.chars):
-        ch, cx0, cx1, _color = p.chars[i]
-        if not ch.isspace() and cx1 > cx0:
-            return cx1
-        i -= 1
-    return p.x1
-
-
-def _make_piece(index: int, line: Line, base: int, chars) -> _Piece | None:
-    # The tail is the line's LIVE text: struck spans are out of the unit's
-    # text (they are collected as struck fragments) but stay in Line.text.
-    raw = line.live_text
-    tail = raw[base:]
-    if _non_space_at(tail) < 0:
-        return None
-    rstripped = raw.rstrip()
-    return _Piece(
-        page_index=index,
-        tail=tail,
-        base=base,
-        j_start=0,
-        j_end=0,
-        x0=line.bbox[0],
-        y0=line.bbox[1],
-        x1=line.bbox[2],
-        y1=line.bbox[3],
-        no_space_next=rstripped.endswith(("-", "\u00ad")),
-        chars=chars,
-        span_blue=any(_is_blue(sp.color) for sp in line.spans if not sp.struck),
-        struck_frags=_tail_struck_frags(line, base),
+    if not sections:
+        return Extraction([], [], [], [], [])
+    body = range(sections[0].start_page, _body_end(doc))
+    walk = body
+    walker = _Walker(doc, sections)
+    if pages is not None:
+        walk = range(max(body.start, pages.start), min(body.stop, pages.stop))
+        before = [s for s in sections if s.start_page < walk.start]
+        walker.section = before[-1] if before else None
+        sections = [s for s in sections if s.start_page in walk]
+    for index in walk:
+        walker.page(index)
+    walker.close()
+    found = {u.section for u in walker.units}
+    empty = [s.id for s in sections if s.id not in found]
+    return Extraction(
+        units=walker.units,
+        unassigned=walker.unassigned,
+        skipped_pages=sorted(walker.skipped),
+        empty_sections=empty,
+        duplicates=walker.duplicates,
+        problems=walker.problems,
+        joins=walker.joins,
+        lines=walker.lines,
     )
 
 
-def _build_unit(
-    sec: Section,
-    number: int,
-    ptype: str | None,
-    pieces: list[_Piece],
-    page_at,
-) -> Unit:
-    # Join the raw line tails (one space; none after a hyphen or soft hyphen
-    # break), then normalize and collapse: the recorded normalizations apply
-    # to the joined text, so a ligature split across a line break ("Traﬃ" +
-    # "c") is healed while the others ("Buﬀ er") are left as recorded.
-    j_starts: list[int] = []
-    j_ends: list[int] = []
-    chunks: list[str] = []
-    pos = 0
-    for k, p in enumerate(pieces):
-        if k > 0 and not pieces[k - 1].no_space_next:
-            chunks.append(" ")
-            pos += 1
-        j_starts.append(pos)
-        pos += len(p.tail)
-        j_ends.append(pos)
-        chunks.append(p.tail)
-        p.j_start = j_starts[k]
-        p.j_end = j_ends[k]
-    joined = "".join(chunks)
-    norm, norm_map = _normalize_with_map(joined)
-    text, text_map = _collapse(norm, norm_map)
-    if not text:
-        return None  # type: ignore[return-value]
+def body_pages(doc: pymupdf.Document, sections: list[Section]) -> range:
+    """0-based indexes of the pages `extract_paragraphs_report` walks: the Parts."""
+    return range(sections[0].start_page if sections else 0, _body_end(doc))
 
-    # Offsets where each line's first character began in the normalized
-    # text, for the rule that a list marker at the start of a PDF line starts
-    # a new sentence. text_map takes a text index straight to the joined text.
-    first_t: dict[int, int] = {}
-    for t, j in enumerate(text_map):
-        first_t.setdefault(j, t)
-    line_starts: set[int] = set()
-    for p in pieces:
-        j0 = p.j_start + _non_space_at(p.tail)
-        if j0 in first_t:
-            line_starts.add(first_t[j0])
 
-    sentences_raw = split_sentences_with_offsets(text, frozenset(line_starts))
-    assert " ".join(s for s, _a, _b in sentences_raw) == text
+def unparsed_lines(page: Page) -> PageLines:
+    """The lines of a page outside the body: all `skipped`, the furniture set aside."""
+    acc = _page_lines(page)
+    acc.pieces.extend(Piece("skipped", ln.text, ln.text, ln.bbox) for ln in page.lines)
+    return acc
 
-    def piece_at(j: int) -> int:
-        lo, hi = 0, len(pieces) - 1
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if j < j_ends[mid]:
-                hi = mid
+
+def _page_lines(page: Page) -> PageLines:
+    acc = PageLines(
+        page=page.index + 1,
+        label=page.label,
+        width=page.width,
+        height=page.height,
+        lines=[ln.text for ln in page.lines],
+        removed=[ln.text for ln in page.removed],
+    )
+    acc.pieces.extend(Piece("furniture", ln.text, ln.text, ln.bbox) for ln in page.removed)
+    return acc
+
+
+def _body_end(doc: pymupdf.Document) -> int:
+    """0-based index of the first page after the Parts (the first appendix), or the page count."""
+    seen_part = False
+    for level, title, page in doc.get_toc(simple=True):
+        if level != 1:
+            continue
+        if re.match(r"Part\s+\d", title):
+            seen_part = True
+        elif seen_part:
+            return page - 1
+    return len(doc)
+
+
+def _is_hidden(color: int, alpha: int) -> bool:
+    """White or fully transparent text, never shown to a reader."""
+    r, g, b = (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF
+    return alpha == 0 or min(r, g, b) >= 0xF0
+
+
+@dataclass
+class _Char:
+    row: int  # key into _Paragraph.rows
+    x0: float
+    x1: float
+    blue: int | None  # the colour, when it is a Texas blue
+    struck: bool = False  # printed with a line through it
+
+
+@dataclass
+class _Row:
+    page: int  # 0-based
+    bbox: BBox  # union of the paragraph's line boxes on this visual row
+    run: int  # contiguous run of lines on the page
+    revised: bool
+    key: tuple[int, int]  # (page, visual row on the page)
+
+
+@dataclass
+class _Paragraph:
+    section: Section
+    number: int
+    ptype: str | None
+    chars: list[str] = field(default_factory=list)
+    src: list[_Char | None] = field(default_factory=list)
+    rows: list[_Row] = field(default_factory=list)
+    breaks: list[int] = field(default_factory=list)  # offsets where an inner list item starts
+    page_labels: dict[int, str] = field(default_factory=dict)
+    last_x1: float = 0.0  # right edge of the last line appended
+    pieces: list[Piece] = field(default_factory=list)  # the line pieces it claimed
+    ends_soft_hyphen: bool = False  # last line's last visible character was U+00AD
+    ends_spaced_hyphen: bool = False  # last line ended in a hyphen preceded by a space
+
+
+class _Walker:
+    """Walks the body pages in order, tracking Section, paragraph type and the open paragraph."""
+
+    def __init__(self, doc: pymupdf.Document, sections: list[Section]):
+        self.doc = doc
+        self.by_page: dict[int, list[Section]] = {}
+        for s in sections:
+            self.by_page.setdefault(s.start_page, []).append(s)
+        self.units: list[Unit] = []
+        self.unassigned: list[Unassigned] = []
+        self.skipped: set[int] = set()
+        self.duplicates: list[str] = []
+        self.problems: list[str] = []
+        self.joins: list[str] = []
+        self.seen_ids: set[str] = set()
+        self.section: Section | None = None
+        self.ptype: str | None = None
+        self.notes = False
+        self.para: _Paragraph | None = None
+        # A caption or title met while a paragraph is open suspends it: a figure may sit beside the
+        # text or between two parts of a paragraph.
+        self.suspended = False
+        self.new_run = True
+        self.lines: list[PageLines] = []
+        self.acc: PageLines | None = None
+
+    # Page walk
+
+    def page(self, index: int) -> None:
+        page = load_page(self.doc, index)
+        self.acc = _page_lines(page)
+        self.lines.append(self.acc)
+        chars = _line_chars(self.doc[index])
+        headings: dict[int, Section] = {}
+        for s in self.by_page.get(index, []):
+            y = locate_heading(page, s.id)
+            n = next((k for k, ln in enumerate(page.lines) if ln.bbox[1] == y), None)
+            if n is None:
+                self.problems.append(f"Section {s.id}: no heading on PDF page {index + 1}")
             else:
-                lo = mid + 1
-        return lo
+                headings[n] = s
+        self.new_run = True
+        row_top: float | None = None
+        row_key = -1
+        for n, line in enumerate(page.lines):
+            centre = (line.bbox[1] + line.bbox[3]) / 2
+            if row_top is None or centre - row_top > 3.0:
+                row_top, row_key = centre, row_key + 1
+            spans = chars.get(_key(line.bbox))
+            if spans is None:
+                self.problems.append(f"PDF page {index + 1}: no characters for {line.text!r}")
+                spans = []
+            self._line(page, line, spans, headings.get(n), row_key)
 
-    def raw_char(t: int) -> tuple:
-        """(char, x0, x1, color) of the raw character a text offset maps to."""
-        p = pieces[piece_at(text_map[t])]
-        if p.chars is None:
-            return (" ", p.x0, p.x1, 0)
-        return p.chars[p.base + (text_map[t] - p.j_start)]
+    def _line(
+        self, page: Page, line: Line, chars: list, heading: Section | None, row_key: int
+    ) -> None:
+        spans = [s for s in line.spans if s.text.strip()]
+        if not spans:
+            self._piece(line, "unassigned")
+            return
+        text = normalize_text(line.text).strip()
+        main = max(spans, key=lambda s: len(s.text.strip()))
+        sans = not main.font.startswith("TimesNewRoman")
 
-    sentences: list[dict] = []
-    for n, (s, a, b) in enumerate(sentences_raw, start=1):
-        j_lo = text_map[a]
-        j_hi = text_map[b - 1]
-        touched = [k for k, p in enumerate(pieces) if not (j_ends[k] <= j_lo or j_starts[k] > j_hi)]
-        spans: list[dict] = []
-        revised = False
-        for t, k in enumerate(touched):
-            p = pieces[k]
-            x0 = _clip_x0(p, j_lo - p.j_start) if t == 0 else p.x0
-            x1 = _clip_x1(p, j_hi - p.j_start) if t == len(touched) - 1 else p.x1
-            spans.append({"page": p.page_index + 1, "bbox": [x0, p.y0, x1, p.y1]})
-            page = page_at(p.page_index)
-            if any(b0 < p.y1 and b1 > p.y0 for b0, b1 in page.revision_bars):
-                revised = True
-        texas = False
-        if not any(pieces[k].chars is None for k in touched):
-            for t2 in range(a, b):
-                if _is_blue(raw_char(t2)[3]):
-                    texas = True
-                    break
+        if main.bold and _NOTES_TITLE.match(text):
+            self._piece(line, "skipped")
+            self._close()
+            self.notes = True
+            self.skipped.add(page.index + 1)
+            return
+        if heading is not None:
+            self._piece(line, "section_heading")
+            self._close()
+            self.section, self.ptype, self.notes = heading, None, False
+            return
+        # The Chapter 4N title is set at body size: a bold "CHAPTER 4N." is a title at any size.
+        is_title = main.bold and (
+            (main.size >= TITLE_MIN_SIZE and not main.font.startswith("Helv"))
+            or bool(_CHAPTER_TITLE.match(text))
+        )
+        if is_title or (main.bold and sans and _CAPTION.match(text + " ")):
+            self._piece(line, "break")
+            if is_title and _PART_OR_CHAPTER.match(text):
+                self._close()
+                self.section, self.ptype, self.notes = None, None, False
+            elif self.para is not None:
+                self.suspended = True
+            return
+
+        number = _paragraph_number(line)
+        if self.notes:
+            if number is None:
+                self._piece(line, "skipped")
+                self.skipped.add(page.index + 1)
+                return
+            self.notes = False
+
+        if PTYPE_X[0] <= line.bbox[0] <= PTYPE_X[1] and _PTYPE.fullmatch(text):
+            self._piece(line, "ptype_heading")
+            self._close()
+            self.ptype = text[:-1]
+            return
+        if number is not None:
+            self._close()
+            if self.section is None:
+                self._unassigned(page, line, "paragraph number outside any Section")
+                return
+            self.para = _Paragraph(self.section, number, self.ptype)
+            self.new_run = True
+            digits = "".join(ch["c"] for span in chars[:1] for ch in span["chars"])
+            self.para.pieces.append(self._piece(line, "number", digits))
+            self._append(page, line, chars[1:], row_key)
+            return
+
+        in_column = TEXT_X[0] <= line.bbox[0] < TEXT_X[1] and line.bbox[2] <= TEXT_MAX_X1
+        body = BODY_SIZE[0] <= main.size <= BODY_SIZE[1] and bool(BODY_FONT.match(main.font))
+        if body and not in_column and self._same_row(page, line, row_key):
+            # PyMuPDF sometimes cuts one printed line in two at a slight change of baseline.
+            in_column = line.bbox[2] <= TEXT_MAX_X1
+        if in_column and body and self.para is not None and self.suspended:
+            if self._resumes(page, line):
+                self.suspended = False
+            else:
+                self._close()
+        if in_column and body and self.para is not None:
+            self._append(page, line, chars, row_key)
+        elif in_column and body:
+            self._unassigned(page, line, "body text outside a paragraph")
         else:
-            texas = any(pieces[k].span_blue for k in touched)
-        # The struck fragments that fall inside this sentence's live range:
-        # a fragment anchored at the sentence's own first live char belongs to
-        # it; one sitting in the gap after its last char belongs to the next
-        # sentence's deleted text and stays in the unit's list only.
-        frags: list[str] = []
-        for k in touched:
-            p = pieces[k]
-            lo_t = j_lo - p.j_start
-            hi_t = j_hi - p.j_start + 1
-            for anchor, frag in p.struck_frags:
-                if lo_t <= anchor < hi_t:
-                    frags.append(frag)
-        sentences.append(
-            {
-                "n": n,
-                "text": s,
-                "spans": spans,
-                "flags": {"texas_change": texas, "revised": revised},
-                "struck": frags,
-            }
+            self._unassigned(page, line, "not body text")
+
+    def _same_row(self, page: Page, line: Line, row_key: int) -> bool:
+        """Whether `line` continues the open paragraph's last line on the same visual row."""
+        if self.para is None or self.suspended or not self.para.rows:
+            return False
+        para = self.para
+        return (
+            para.rows[-1].key == (page.index, row_key)
+            and abs(line.bbox[0] - para.last_x1) <= SAME_ROW_MAX_GAP
         )
 
-    unit_spans: list[dict] = []
-    for p in pieces:
-        if not unit_spans or unit_spans[-1]["page"] != p.page_index + 1:
-            unit_spans.append({"page": p.page_index + 1, "bbox": [p.x0, p.y0, p.x1, p.y1]})
+    def _piece(
+        self, line: Line, role: str, text: str | None = None, live: str | None = None
+    ) -> Piece:
+        """Record what (part of) a line became."""
+        text = line.text if text is None else text
+        piece = Piece(role, text, text if live is None else live, line.bbox)
+        assert self.acc is not None
+        self.acc.pieces.append(piece)
+        return piece
+
+    def _unassigned(self, page: Page, line: Line, reason: str) -> None:
+        self._piece(line, "unassigned")
+        if self.para is not None and not self.suspended:
+            reason += " (inside an open paragraph)"
+        self.unassigned.append(Unassigned(page.index + 1, line.bbox, line.text.strip(), reason))
+
+    def _resumes(self, page: Page, line: Line) -> bool:
+        """Whether body text after a caption or title continues the suspended paragraph.
+
+        It does only when it follows the paragraph's last line directly on the same page: the
+        figure sits beside the text. Text further down belongs to no paragraph and is reported.
+        """
+        para = self.para
+        assert para is not None
+        last = para.rows[-1]
+        if last.page != page.index or line.bbox[1] - last.bbox[3] > MAX_LINE_GAP:
+            return False
+        note = f"{_label(para)}: continues beside a figure on PDF page {page.index + 1}"
+        if note not in self.joins:
+            self.joins.append(note)
+        return True
+
+    # Building a paragraph
+
+    def _append(self, page: Page, line: Line, spans: list, row_key: int) -> None:
+        para = self.para
+        assert para is not None
+        raw: list[str] = []
+        info: list[tuple[float, float, int | None, bool]] = []
+        hidden: list[str] = []
+        for span in spans:
+            if _is_hidden(span["color"], span.get("alpha", 255)):
+                hidden.extend(ch["c"] for ch in span["chars"])
+                continue
+            blue = span["color"] if is_blue(span["color"]) else None
+            for ch in span["chars"]:
+                raw.append(ch["c"])
+                struck = bool(page.strikes) and is_struck(ch["bbox"], page.strikes)
+                info.append((ch["bbox"][0], ch["bbox"][2], blue, struck))
+        text = "".join(raw)
+        if hidden:
+            self._piece(line, "hidden", "".join(hidden))
+        live = "".join(c for c, (_, _, _, struck) in zip(raw, info, strict=True) if not struck)
+        para.pieces.append(self._piece(line, "paragraph", text, live))
+        norm = normalize_text(text)
+        mapping = _map_offsets(text, norm)
+        if not norm.strip():
+            return
+
+        rows = para.rows
+        if rows and not self.new_run:
+            last = rows[-1]
+            if last.page != page.index or line.bbox[1] - last.bbox[3] > MAX_LINE_GAP:
+                self.new_run = True
+        run = (rows[-1].run + (1 if self.new_run else 0)) if rows else 0
+        self.new_run = False
+        revised = any(
+            min(line.bbox[3], y1) - max(line.bbox[1], y0) >= REVISION_MIN_OVERLAP
+            for y0, y1 in page.revision_bars
+        )
+        key = (page.index, row_key)
+        if rows and rows[-1].key == key:
+            row = rows[-1]
+            row.bbox = _union(row.bbox, line.bbox)
+            row.revised |= revised
+            first_in_row = False
         else:
-            box = unit_spans[-1]["bbox"]
-            box[0] = min(box[0], p.x0)
-            box[1] = min(box[1], p.y0)
-            box[2] = max(box[2], p.x1)
-            box[3] = max(box[3], p.y1)
+            row = _Row(page.index, line.bbox, run, revised, key)
+            rows.append(row)
+            first_in_row = True
+        row_index = len(rows) - 1
+        para.page_labels[page.index] = page.label
 
-    pdf_pages: list[int] = []
-    for p in pieces:
-        if not pdf_pages or pdf_pages[-1] != p.page_index + 1:
-            pdf_pages.append(p.page_index + 1)
+        start = 0
+        while start < len(norm) and norm[start].isspace():
+            start += 1
+        if first_in_row:
+            # A new line: join with one space, none after a hyphen, dash or slash, and none
+            # after a soft hyphen (the word continues). A spaced hyphen ("PARK -") keeps its
+            # space, so the next line reads "PARK - RIDE".
+            while para.chars and para.chars[-1] == " ":
+                para.chars.pop()
+                para.src.pop()
+            tight = (
+                bool(para.chars) and para.chars[-1] in _JOIN_TIGHT and not para.ends_spaced_hyphen
+            )
+            if para.chars and not tight and not para.ends_soft_hyphen:
+                para.chars.append(" ")
+                para.src.append(None)
+            para.ends_soft_hyphen = False
+            para.ends_spaced_hyphen = False
+        elif (
+            para.chars
+            and para.chars[-1] != " "
+            and (start > 0 or line.bbox[0] - para.last_x1 >= SPACE_MIN_GAP)
+        ):
+            # Another piece of the same printed line: a space only where one is printed or the
+            # pieces stand apart (a list marker and its text).
+            para.chars.append(" ")
+            para.src.append(None)
+        para.last_x1 = line.bbox[2]
+        if (
+            first_in_row
+            and para.chars
+            and line.bbox[0] >= LIST_MIN_X
+            and _LIST_MARKER.match(norm[start:])
+        ):
+            para.breaks.append(len(para.chars))
+        for j in range(start, len(norm)):
+            ch = norm[j]
+            if ch.isspace():
+                if para.chars and para.chars[-1] == " ":
+                    continue
+                ch = " "
+            x0, x1, blue, struck = info[mapping[j]]
+            para.chars.append(ch)
+            para.src.append(_Char(row_index, x0, x1, blue, struck))
+        # How the next line joins: a soft hyphen at the line end closes the join, and a hyphen
+        # preceded by a space in the text layer keeps it open.
+        para.ends_soft_hyphen = text.rstrip()[-1:] == "\u00ad"
+        para.ends_spaced_hyphen = norm.rstrip().endswith(" -")
 
-    # A paragraph is deleted when its printed text is entirely struck: the
-    # only live remainder is the blue "DELETED" marker (which stays in the
-    # text verbatim).
-    deleted = text == "DELETED"
+    def _close(self) -> None:
+        para, self.para = self.para, None
+        self.suspended = False
+        if para is None:
+            return
+        while para.chars and para.chars[-1] == " ":
+            para.chars.pop()
+            para.src.pop()
+        unit = _unit(para)
+        for piece in para.pieces:
+            piece.unit = unit.id
+        if not unit.text and not unit.flags.deleted:
+            self.problems.append(f"{unit.id}: no text")
+            self._drop(para)
+            return
+        if unit.id in self.seen_ids:
+            self.duplicates.append(unit.id)
+            self._drop(para)
+            return
+        self.seen_ids.add(unit.id)
+        self.units.append(unit)
+
+    @staticmethod
+    def _drop(para: _Paragraph) -> None:
+        for piece in para.pieces:
+            piece.role = "dropped"
+
+    def close(self) -> None:
+        self._close()
+
+
+def _label(para: _Paragraph) -> str:
+    return paragraph_id(para.section.id, para.number)
+
+
+def _unit(para: _Paragraph) -> Unit:
+    """The paragraph as a unit.
+
+    Sentences are split on the printed text, struck text included; each then keeps only its live
+    text, and one left without a letter or digit is dropped (its struck text stays in the unit's
+    `struck`). The rest are numbered without a gap.
+    """
+    s = para.section
+    sentences: list[Sentence] = []
+    struck: list[str] = []
+    unit_flags = Flags()
+    for a, b in sentence_bounds("".join(para.chars), para.breaks):
+        live, fragments = _live(para, a, b)
+        struck.extend(fragments)
+        text = "".join(para.chars[j] if j is not None else " " for j in live)
+        if fragments and not _has_words(text):
+            continue
+        regions, flags = _sentence_regions(para, live)
+        sentences.append(Sentence(len(sentences) + 1, text, regions, flags, fragments))
+        unit_flags.merge(flags)
+    if struck:
+        # Where text is struck, a sentence left with only a "DELETED" marker is deleted, and so
+        # is a paragraph left with nothing else.
+        for sentence in sentences:
+            sentence.flags.deleted = _is_deleted_marker(sentence.text)
+        unit_flags.deleted = all(sentence.flags.deleted for sentence in sentences)
+    text = " ".join(sentence.text for sentence in sentences)
+    pages = sorted({row.page for row in para.rows})
     return Unit(
-        id=paragraph_id(sec.id, number),
+        id=paragraph_id(s.id, para.number),
         kind="paragraph",
-        part=sec.part,
-        chapter=sec.chapter,
-        section=sec.id,
-        section_title=sec.title,
-        number=number,
-        ptype=ptype,
+        part=s.part,
+        chapter=s.chapter,
+        section=s.id,
+        section_title=s.title,
+        number=para.number,
+        ptype=para.ptype,
         text=text,
-        struck=[frag for p in pieces for _anchor, frag in p.struck_frags],
         sentences=sentences,
         rows=None,
         labels=None,
         caption=None,
-        pdf_pages=pdf_pages,
-        page_labels=[page_at(pg - 1).label for pg in pdf_pages],
-        spans=unit_spans,
-        flags={
-            "texas_change": any(s["flags"]["texas_change"] for s in sentences),
-            "revised": any(s["flags"]["revised"] for s in sentences),
-            "deleted": deleted,
-        },
-        refs=_refs(text),
+        pdf_pages=[p + 1 for p in pages],
+        page_labels=[para.page_labels[p] for p in pages],
+        spans=_paragraph_regions(para),
+        flags=unit_flags,
+        refs=find_refs(text),
+        struck=struck,
     )
 
 
-def _walk_section(
-    sec: Section,
-    end: int,
-    page_at,
-    units: list[Unit],
-    unassigned: dict[int, int],
-    roles: dict[int, list] | None = None,
-) -> None:
-    """Walk one section's lines in order and append its paragraph units.
+def _live(para: _Paragraph, a: int, b: int) -> tuple[list[int | None], list[str]]:
+    """The live characters of para.chars[a:b] (offsets, None for a joining space), whitespace
+    collapsed and trimmed, and the struck fragments in order.
 
-    ``end`` is the last 0-based page the section owns (its clamped parse
-    end); a heading line for a different section ends the walk early, since
-    the next section takes over the page. With ``roles``, each kept line
-    also gets its :class:`LineRole` in ``roles[page][line]`` (first writer
-    wins; the caller pre-allocates one slot per kept line).
+    A fragment is a run of struck characters with no live character between them; removing it
+    leaves one space if a space stood before or after it, none otherwise.
     """
-    char_cache: dict[int, list | None] = {}
-
-    def line_chars_for(page: Page) -> list | None:
-        if page.index not in char_cache:
-            char_cache[page.index] = _kept_line_chars(page)
-        return char_cache[page.index]
-
-    def assign(index: int, li: int, role: str, unit_id: str | None = None) -> None:
-        if roles is not None and roles[index][li] is None:
-            roles[index][li] = LineRole(role, unit_id)
-
-    open_number: int | None = None
-    open_ptype: str | None = None
-    open_pieces: list[_Piece] = []
-    open_refs: list[tuple[int, int, str]] = []  # the open paragraph's (page, line, role)
-    cur_ptype: str | None = None
-
-    def flush() -> None:
-        nonlocal open_number, open_pieces, open_refs
-        if open_number is None:
-            return
-        unit = _build_unit(sec, open_number, open_ptype, open_pieces, page_at)
-        if unit is not None:
-            units.append(unit)
-            for index, li, role in open_refs:
-                assign(index, li, role, unit.id)
+    live: list[int | None] = []
+    fragments: list[str] = []
+    fragment: list[str] = []
+    space = fragment_space = False
+    for j in range(a, b):
+        ch, src = para.chars[j], para.src[j]
+        if ch == " ":
+            space = bool(live)
+            fragment_space = bool(fragment)
+        elif src is not None and src.struck:
+            if fragment_space:
+                fragment.append(" ")
+            fragment.append(ch)
+            fragment_space = False
         else:
-            # The paragraph built no text; its lines joined no unit.
-            for index, li, _role in open_refs:
-                assign(index, li, "unassigned")
-        open_number = None
-        open_pieces = []
-        open_refs = []
-
-    heading_y = locate_heading(page_at(sec.start_page), sec.id)
-    for index in range(sec.start_page, end + 1):
-        page = page_at(index)
-        lchars = line_chars_for(page)
-        for li, line in enumerate(page.lines):
-            if index == sec.start_page and heading_y is not None and line.bbox[1] < heading_y:
-                continue
-            num = _is_number_line(line)
-            if num is not None:
-                flush()
-                open_number = num
-                open_ptype = cur_ptype
-                open_pieces = []
-                open_refs = []
-                # The number sits at the front of the line's live text (it is
-                # printed, never struck); base skips it in the live text.
-                live = line.live_text
-                number = line.text[:2]
-                base = 0
-                if live.startswith(number):
-                    base = len(number)
-                    while base < len(live) and live[base].isspace():
-                        base += 1
-                piece = _make_piece(index, line, base, lchars[li] if lchars else None)
-                if piece is not None:
-                    open_pieces.append(piece)
-                    open_refs.append((index, li, "number"))
-                continue
-            ptype = _is_ptype_heading(line)
-            if ptype is not None:
-                flush()
-                cur_ptype = ptype
-                unassigned[index] = unassigned.get(index, 0) + 1
-                assign(index, li, "ptype_heading")
-                continue
-            hid = section_heading_id(line)
-            if hid is not None:
-                flush()
-                if hid != sec.id:
-                    break  # the next section takes over this page
-                unassigned[index] = unassigned.get(index, 0) + 1
-                assign(index, li, "section_heading")
-                continue
-            if _is_break(line):
-                flush()
-                unassigned[index] = unassigned.get(index, 0) + 1
-                assign(index, li, "break")
-                continue
-            if _is_body_line(line) and open_number is not None:
-                piece = _make_piece(index, line, 0, lchars[li] if lchars else None)
-                if piece is not None:
-                    open_pieces.append(piece)
-                    open_refs.append((index, li, "paragraph"))
-                continue
-            unassigned[index] = unassigned.get(index, 0) + 1
-            assign(index, li, "unassigned")
-    flush()
+            if fragment:
+                fragments.append("".join(fragment))
+                fragment, fragment_space = [], False
+            if space:
+                live.append(None)
+                space = False
+            live.append(j)
+    if fragment:
+        fragments.append("".join(fragment))
+    return live, fragments
 
 
-def extract_paragraphs_with_roles(
-    doc: pymupdf.Document,
-    sections: list[Section],
-    page_cache: dict[int, Page] | None = None,
-) -> tuple[list[Unit], dict[int, int], dict[int, list[LineRole]]]:
-    """Every numbered paragraph as a Unit, plus the role of every kept line.
+def _has_words(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
 
-    Returns ``(units, unassigned, roles)``: the units in section order;
-    ``unassigned`` the per-page count (0-based page index) of lines inside a
-    section's parse range that join no paragraph (see
-    :func:`extract_paragraphs`); and ``roles`` one :class:`LineRole` per
-    kept line (in the page's line order) for every page inside a section's
-    parse range. A line that still has no role after the walks (the lines
-    before a section's own heading on a page the previous section did not
-    walk) is unassigned. Pages outside every parse range have no entry:
-    their lines are skipped. ``page_cache``, when given, is filled with and
-    read from so the structure walk and the extraction share loaded pages.
-    """
-    stops = stop_pages(doc)
-    pages: dict[int, Page] = dict(page_cache) if page_cache else {}
 
-    def page_at(index: int) -> Page:
-        if index not in pages:
-            pages[index] = load_page(doc, index)
-        return pages[index]
+def _is_deleted_marker(text: str) -> bool:
+    """Whether live text is only a "DELETED" marker, with any list marker and punctuation."""
+    rest = text
+    marker = _LIST_MARKER.match(rest)
+    if marker:
+        rest = rest[marker.end() :]
+    return "DELETED" in rest and not _has_words(rest.replace("DELETED", ""))
 
-    roles: dict[int, list] = {}
-    for sec in sections:
-        end = section_parse_end(sec, stops)
-        for index in range(sec.start_page, end + 1):
-            roles.setdefault(index, [None] * len(page_at(index).lines))
 
-    units: list[Unit] = []
-    unassigned: dict[int, int] = {}
+def _paragraph_regions(para: _Paragraph) -> list[Region]:
+    """One box per contiguous run of the paragraph's lines on a page."""
+    regions: list[Region] = []
+    last_run = None
+    for row in para.rows:
+        if regions and row.run == last_run:
+            regions[-1].bbox = _union(regions[-1].bbox, row.bbox)
+        else:
+            regions.append(Region(row.page + 1, row.bbox))
+        last_run = row.run
+    return regions
 
-    for sec in sections:
-        end = section_parse_end(sec, stops)
-        if end < sec.start_page:
+
+def _sentence_regions(para: _Paragraph, chars: list[int | None]) -> tuple[list[Region], Flags]:
+    """One box per visual line the sentence's live characters touch, clipped to them (split where
+    struck text lies between them); and its flags."""
+    flags = Flags()
+    extents: dict[int, list[list[float]]] = {}
+    last: dict[int, int] = {}  # row -> offset of its last live character so far
+    for j in chars:
+        if j is None:
             continue
-        _walk_section(sec, end, page_at, units, unassigned, roles)
-    for role_list in roles.values():
-        for li, role in enumerate(role_list):
-            if role is None:
-                role_list[li] = LineRole("unassigned")
-    if page_cache is not None:
-        page_cache.update(pages)
-    return units, unassigned, roles
+        src = para.src[j]
+        if src is None or para.chars[j] == " ":
+            continue
+        boxes = extents.setdefault(src.row, [])
+        gap = src.row in last and any(
+            (k := para.src[i]) is not None and k.struck for i in range(last[src.row] + 1, j)
+        )
+        if not boxes or gap:
+            boxes.append([src.x0, src.x1])
+        else:
+            box = boxes[-1]
+            box[0], box[1] = min(box[0], src.x0), max(box[1], src.x1)
+        last[src.row] = j
+        if src.blue is not None:
+            flags.texas_change = True
+            color = f"#{src.blue:06x}"
+            if color not in flags.texas_colors:
+                flags.texas_colors.append(color)
+    regions = []
+    for row_index in sorted(extents):
+        row = para.rows[row_index]
+        for x0, x1 in extents[row_index]:
+            regions.append(Region(row.page + 1, (x0, row.bbox[1], x1, row.bbox[3])))
+        flags.revised |= row.revised
+    return regions, flags
 
 
-def extract_paragraphs(
-    doc: pymupdf.Document, sections: list[Section]
-) -> tuple[list[Unit], dict[int, int]]:
-    """Every numbered paragraph of the manual as a Unit.
+def _paragraph_number(line: Line) -> int | None:
+    """The paragraph number printed at the start of `line`, found by position and font."""
+    first = next((s for s in line.spans if s.text.strip()), None)
+    if first is None or not NUMBER_X[0] <= first.bbox[0] <= NUMBER_X[1]:
+        return None
+    if not NUMBER_SIZE[0] <= first.size <= NUMBER_SIZE[1] or first.bold:
+        return None
+    if not NUMBER_FONT.match(first.font):
+        return None
+    m = _NUMBER.fullmatch(first.text)
+    return int(m[1]) if m else None
 
-    Returns ``(units, unassigned)``: the units in section order, and
-    ``unassigned`` the per-page count (0-based page index) of lines inside a
-    section's parse range that join no paragraph (captions, sign labels,
-    table cells, margin labels). Pages past a section's clamped parse end
-    (the appendices and back matter) are skipped and not counted; see
-    :func:`section_parse_end`. The Typical Application figures and their
-    numbered notes (Chapter 6P) are not paragraphs: notes use "1." markers,
-    not the number column, so they never open one.
+
+def _line_chars(pdf_page: pymupdf.Page) -> dict[tuple, list[dict]]:
+    """The raw spans (with per-character boxes) of every line, keyed by the line's box.
+
+    `load_page` reads the same text with the same flags, so a line's box identifies it. The span
+    that holds a paragraph number is dropped by the caller (`chars[1:]`), so blank spans before
+    it are removed here.
     """
-    units, unassigned, _roles = extract_paragraphs_with_roles(doc, sections)
-    return units, unassigned
+    out: dict[tuple, list[dict]] = {}
+    for block in pdf_page.get_text("rawdict", flags=_TEXT_FLAGS)["blocks"]:
+        for line in block.get("lines", []):
+            spans = line["spans"]
+            while spans and not "".join(c["c"] for c in spans[0]["chars"]).strip():
+                spans = spans[1:]
+            out[_key(line["bbox"])] = spans
+    return out
+
+
+def _key(bbox) -> tuple:
+    return tuple(round(v, 3) for v in bbox)
+
+
+def _map_offsets(raw: str, norm: str) -> list[int]:
+    """For each character of `norm` (= normalize_text(raw)), the index of its source in `raw`."""
+    if raw == norm:
+        return list(range(len(raw)))
+    out: list[int] = []
+    matcher = difflib.SequenceMatcher(None, raw, norm, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        for j in range(j1, j2):
+            if tag == "equal":
+                out.append(i1 + j - j1)
+            elif tag == "replace":
+                out.append(min(i2 - 1, i1 + (j - j1) * (i2 - i1) // (j2 - j1)))
+            elif tag == "insert":
+                out.append(max(0, min(i1, len(raw) - 1)))
+    return out
+
+
+def _union(a: BBox, b: BBox) -> BBox:
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))

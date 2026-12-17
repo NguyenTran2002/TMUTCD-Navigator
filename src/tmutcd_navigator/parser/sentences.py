@@ -1,130 +1,169 @@
-"""Sentence splitting for joined paragraph text.
+"""Sentence splitting and reference finding: pure text functions.
 
-Pure text functions, no PyMuPDF: the input is a paragraph's joined text with
-single spaces between words, and the output sentences are exact substrings
-whose single-space join is the input again.
+A paragraph's text has single spaces only, so every sentence boundary is one space: the sentences
+joined with single spaces give the text back exactly.
 """
 
 import re
+from collections.abc import Iterable
 
-# Words whose terminal period never ends a sentence, keyed by lowercased form
-# without the final period ("Sect." -> "sect", "e.g." -> "e.g").
+# Words that end with a period without ending the sentence, compared lowercase without the period.
 ABBREVIATIONS = frozenset(
     {
-        "sec",
         "sect",
-        "fig",
+        "sects",
+        "sec",
         "no",
         "nos",
+        "fig",
+        "figs",
+        "vol",
+        "rev",
+        "par",
+        "para",
+        "ch",
+        "subch",
+        "art",
         "approx",
-        "e.g",
-        "i.e",
-        "u.s",
         "vs",
+        "inc",
+        "co",
+        "corp",
+        "ltd",
+        "jr",
+        "sr",
+        "dr",
         "mr",
         "mrs",
         "ms",
         "st",
+        "ave",
+        "blvd",
+        "hwy",
+        "rd",
+        "mt",
+        "ft",
+        "dept",
+        "govt",
+        "al",
+        "tex",
+        "transp",
+        "admin",
+        "stat",
+        "pub",
+        "v",
     }
 )
 
-_SENTENCE_END = ".!?"
-_CLOSING = "\"'”)]]"
-_OPENING = "\"'“("
-# A list item beginning a candidate sentence: "A. " / "1. " / "a. "
-# (no ^: Pattern.match(text, pos) anchors at pos, and ^ would only match 0)
-_ITEM = re.compile(r"[A-Za-z0-9]{1,2}\. ")
+# Dotted initials ending the final word: "U.S.", "e.g.", "i.e.", "C.F.R.", "a.m.", also after an
+# attached prefix with no space ("OPM—U.S.").
+_DOTTED_END = re.compile(r"(?:[A-Za-z]\.){2,}$")
+# A list marker on its own: "A.", "a.", "1.", "13A.", "ii.", "(c)", "1)".
+_MARKER = re.compile(r"[(\[]?(?:[A-Za-z]|\d{1,3}[A-Za-z]?|[ivxlc]{1,5})[.)\]]")
+_CLOSERS = "\"'\u201d\u2019)]"
+_OPENERS = "\"'\u201c\u2018(["
+_ENDERS = ".?!"
 
 
-def _is_marker_period(text: str, i: int) -> bool:
-    """True when the period at ``i`` ends a list marker token ("A." / "1.").
-
-    The token is 1-2 alphanumerics preceded by neither an alphanumeric nor a
-    hyphen; the hyphen check keeps sign and figure references ("2B-1.") and
-    multi-digit numbers ("1923.") out of the marker class.
-    """
-    j = i - 1
-    length = 0
-    while j >= 0 and text[j].isalnum() and length < 2:
-        length += 1
-        j -= 1
-    return length in (1, 2) and (j < 0 or not (text[j].isalnum() or text[j] == "-"))
+def _paired_parentheses(text: str) -> list[tuple[int, int]]:
+    """(open, close) offsets of every matched pair of parentheses; unmatched ones are ignored."""
+    pairs: list[tuple[int, int]] = []
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            pairs.append((stack.pop(), i))
+    return pairs
 
 
-def _abbreviation_word(text: str, i: int) -> str:
-    """The word ending at the period at ``i``: a run of alphanumerics and periods."""
-    j = i
-    while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "."):
-        j -= 1
-    return text[j:i].lower()
-
-
-def _is_sentence_end(text: str, i: int) -> bool:
-    """True when the punctuation at ``i`` ends a sentence (next one starts after)."""
-    n = len(text)
-    j = i + 1
-    while j < n and text[j] in _CLOSING:
-        j += 1
-    k = j
-    while k < n and text[k] == " ":
-        k += 1
-    if k >= n:
+def _ends_sentence(text: str, start: int, end: int) -> bool:
+    """Whether text[start:end] (one sentence so far) ends at a sentence-final mark."""
+    stripped = text[start:end].rstrip(_CLOSERS)
+    if not stripped or stripped[-1] not in _ENDERS:
+        return False
+    if stripped[-1] != ".":
         return True
-    c = text[k]
-    if not (c.isupper() or c.isdigit() or c in _OPENING):
+    token_start = stripped.rfind(" ") + 1
+    token = stripped[token_start:].lstrip(_OPENERS)
+    if _DOTTED_END.search(token) or token[:-1].lower() in ABBREVIATIONS:
         return False
-    if c in _OPENING and (k + 1 >= n or not (text[k + 1].isupper() or text[k + 1].isdigit())):
-        return False
-    if text[i + 1].isdigit():
-        return False  # decimal or section/figure number ("0.5", "4L.02")
-    if _is_marker_period(text, i):
-        return False
-    return _abbreviation_word(text, i) not in ABBREVIATIONS
+    if not _MARKER.fullmatch(token):
+        return True
+    # A list marker ("A.", "1.") opens a sentence or follows a colon, semicolon, comma or "and";
+    # after any other word ("Part 6.", "Appendix A.") the letter or number ends the sentence.
+    previous = stripped[:token_start].rstrip().rsplit(" ", 1)[-1]
+    return not (token_start == 0 or previous[-1:] in ":;," or previous in ("and", "or"))
 
 
-def _cut_gaps(text: str, line_starts: frozenset[int]) -> list[int]:
-    """Indices of the single spaces that separate sentences."""
-    gaps: set[int] = set()
-    n = len(text)
-    i = 0
-    while i < n:
-        c = text[i]
-        if c in _SENTENCE_END and _is_sentence_end(text, i):
-            j = i + 1
-            while j < n and text[j] in _CLOSING:
-                j += 1
-            if j < n and text[j] == " ":
-                gaps.add(j)
-        elif c == ":" and i + 2 < n and text[i + 1] == " " and _ITEM.match(text, i + 2):
-            gaps.add(i + 1)
+def _starts_sentence(text: str, i: int) -> bool:
+    """Whether text[i:] starts with a capital, after any opening quotes or brackets."""
+    while i < len(text) and text[i] in _OPENERS:
         i += 1
-    for p in line_starts:
-        if 0 < p < n and text[p - 1] == " " and _ITEM.match(text, p):
-            gaps.add(p - 1)
-    return sorted(g for g in gaps if text[g] == " ")
+    return i < len(text) and text[i].isupper()
 
 
-def split_sentences_with_offsets(
-    text: str, line_starts: frozenset[int] = frozenset()
-) -> list[tuple[str, int, int]]:
-    """Split joined paragraph text into sentences with their spans.
+def sentence_bounds(text: str, breaks: Iterable[int] = ()) -> list[tuple[int, int]]:
+    """(start, end) offsets of the sentences of `text`.
 
-    Returns ``(sentence, start, end)`` triples whose single-space join is the
-    input. ``line_starts`` holds the offsets where a PDF line began; a list
-    marker ("A." "1.") at such a position starts a new sentence even when the
-    preceding text ends in a colon.
+    A sentence ends at ".", "?" or "!" (closing quotes and brackets may follow) before a space and
+    a capital, except after an abbreviation, dotted initials or a list marker that opens the
+    sentence, and never inside a matched pair of parentheses. `breaks` are offsets where a new
+    sentence must start (inner list items found by their position on the page); each must follow
+    a space.
     """
-    gaps = _cut_gaps(text, line_starts)
-    out: list[tuple[str, int, int]] = []
+    if not text:
+        return []
+    forced = {b for b in breaks if 0 < b < len(text) and text[b - 1] == " "}
+    pairs = _paired_parentheses(text)
+    bounds: list[tuple[int, int]] = []
     start = 0
-    for g in gaps:
-        out.append((text[start:g], start, g))
-        start = g + 1
-    if start < len(text):
-        out.append((text[start:], start, len(text)))
-    return out
+    for m in re.finditer(" ", text):
+        i = m.start()
+        nxt = i + 1
+        if nxt in forced:
+            split = True
+        else:
+            split = (
+                _ends_sentence(text, start, i)
+                and _starts_sentence(text, nxt)
+                and not any(o < i < c for o, c in pairs)
+            )
+        if split and i > start:
+            bounds.append((start, i))
+            start = nxt
+    bounds.append((start, len(text)))
+    return bounds
 
 
-def split_sentences(text: str) -> list[str]:
-    """Split joined paragraph text into sentences (single-space join == text)."""
-    return [s for s, _a, _b in split_sentences_with_offsets(text)]
+def split_sentences(text: str, breaks: Iterable[int] = ()) -> list[str]:
+    """The sentences of `text`; joined with single spaces they give `text` back."""
+    return [text[a:b] for a, b in sentence_bounds(text, breaks)]
+
+
+# References: "Figure 2B-1", "Table 2B-1", "Section 2B.05", and lists after a plural
+# ("Sections 2B.05 and 2B.06", "Figures 6P-1 through 6P-3").
+_FIG_NUM = r"\d[A-Z]-\d+[A-Z]?(?![\w-])"
+_SEC_NUM = r"\d[A-Z]\.\d{2}(?:[A-Z](?![a-z]))?(?![\d])"
+_JOINER = r"(?:,\s*(?:and\s+|or\s+)?|\s+(?:and|or|through|to)\s+)"
+_REF = re.compile(
+    rf"\b(?P<kind>Figure|Table|Section)(?P<plural>s?)\s+"
+    rf"(?P<list>(?:{_FIG_NUM}|{_SEC_NUM})(?:{_JOINER}(?:{_FIG_NUM}|{_SEC_NUM}))*)"
+)
+_REF_ITEM = re.compile(rf"{_SEC_NUM}|{_FIG_NUM}")
+
+
+def find_refs(text: str) -> list[str]:
+    """Ids of the figures, tables and Sections named in `text`, de-duplicated in order."""
+    refs: list[str] = []
+    for m in _REF.finditer(text):
+        kind = m["kind"]
+        items = _REF_ITEM.findall(m["list"]) if m["plural"] else [_REF_ITEM.match(m["list"])[0]]
+        for item in items:
+            is_section = "." in item
+            if is_section != (kind == "Section"):
+                continue
+            ref = f"{kind.lower()}-{item}"
+            if ref not in refs:
+                refs.append(ref)
+    return refs

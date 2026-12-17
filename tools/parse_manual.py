@@ -1,17 +1,12 @@
-"""Parse the manual into citable units and prove the parse is lossless.
+"""Parse the manual into citable units and prove, in a report, that the parse lost nothing.
 
-    uv run tools/parse_manual.py                  # the whole manual
-    uv run tools/parse_manual.py --pages 129-131  # checks and overlays on a range
-    uv run tools/parse_manual.py --seed 7         # another random overlay sample
+    uv run tools/parse_manual.py                    # the whole manual
+    uv run tools/parse_manual.py --pages 125-135    # a quick run over PDF pages 125-135
 
-The extraction is always whole-manual (units.jsonl and sections.json are the
-complete outputs); --pages restricts the checks, the report's page lists and
-the overlay images. Writes into the output directory (default data/parsed/):
-units.jsonl (one unit per line, document order), sections.json, report.md and
-overlays/page-<n>.png. `make parse` runs the same.
+Writes to data/parsed/ (or --out): units.jsonl (one unit per line, document order),
+sections.json, report.md (every check, pass or fail, and every failure) and overlays/page-<n>.png
+(the boxes drawn on a sample of pages). `make parse` runs the same.
 """
-
-from __future__ import annotations
 
 import argparse
 import dataclasses
@@ -24,581 +19,619 @@ import time
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
 import pymupdf
 
-from tmutcd_navigator.parser import pages, structure, verify
+from tmutcd_navigator.parser.accounting import ROLES, PageLines
+from tmutcd_navigator.parser.pages import load_page, normalize_text, revision_bar_rects
 from tmutcd_navigator.parser.paragraphs import (
-    LineRole,
-    extract_paragraphs_with_roles,
+    Extraction,
+    body_pages,
+    extract_paragraphs_report,
+    unparsed_lines,
+)
+from tmutcd_navigator.parser.structure import Section, load_sections
+from tmutcd_navigator.parser.units import PTYPES, Unit
+from tmutcd_navigator.parser.verify import (
+    ACCOUNTING,
+    BBOXES,
+    LOSSLESS,
+    PAGE_MODEL,
+    PAGE_ORDER,
+    PDFTOTEXT,
+    SUBSTRING,
+    UNEXTRACTED_ROLES,
+    UNIQUE_IDS,
+    EmptySection,
+    Finding,
+    NumberGap,
+    TextComparison,
+    chars,
+    check_accounting,
+    check_bboxes,
+    check_lossless,
+    check_page_model,
+    check_page_order,
+    check_substrings,
+    check_unique_ids,
+    compare_texts,
+    describe,
+    empty_sections,
+    number_gaps,
+    split_pdftotext,
+    unextracted,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MANUAL = REPO_ROOT / "data" / "manual" / "tmutcd-revision-1-2026-10-12.pdf"
+DEFAULT_PDF = REPO_ROOT / "data" / "manual" / "tmutcd-revision-1-2026-10-12.pdf"
 DEFAULT_OUT = REPO_ROOT / "data" / "parsed"
-DPI = 100
-FIXED_OVERLAY_PAGES = (129, 125, 970)  # PDF page numbers, 1-based
-RANDOM_OVERLAY_PAGES = 10
-DEFAULT_SEED = 42
-LEGEND_MARGIN = 20.0  # points of extra top margin the overlays reserve for the legend
 
-# Overlay colours: paragraph boxes by ptype, sentence boxes, revision bars,
-# and the 30%-alpha fill for the lines no unit claims yet.
+# PDF pages always drawn: Sections 2B.04-2B.05 (the reference page), a page of figures beside
+# text, and a revised Texas page; then a seeded random sample of body pages.
+OVERLAY_PAGES = (129, 125, 970)
+OVERLAY_SAMPLE = 10
+DEFAULT_SEED = 2026
+OVERLAY_DPI = 100
+LEGEND_HEIGHT = 16.0  # points added above the page for the legend
+
 PTYPE_COLORS = {
-    "Standard": (220, 0, 0),
-    "Guidance": (255, 180, 0),
-    "Option": (0, 160, 0),
-    "Support": (120, 120, 120),
+    "Standard": (0.85, 0.1, 0.1),
+    "Guidance": (0.95, 0.6, 0.0),
+    "Option": (0.1, 0.6, 0.2),
+    "Support": (0.5, 0.5, 0.5),
 }
-NO_PTYPe_COLOR = (0, 0, 0)
-SENTENCE_COLOR = (0, 0, 200)
-REVISION_COLOR = (255, 0, 255)
-UNASSIGNED_FILL = np.array([255, 255, 0])
-UNASSIGNED_ALPHA = 0.30
+NO_PTYPE_COLOR = (0.0, 0.0, 0.0)
+SENTENCE_COLOR = (0.1, 0.3, 0.95)
+REVISION_COLOR = (0.9, 0.0, 0.9)
+UNASSIGNED_COLOR = (1.0, 0.85, 0.0)
+
+# pdftotext tolerance: two glyphs of one character this close (points) are one drawn twice.
+DUPLICATE_GLYPH_DISTANCE = 1.5
+
+_PYMUPDF_ONLY_HYPHEN = "hyphen at a line end (pdftotext joins the word and drops it)"
+_PYMUPDF_ONLY_DUPLICATE = "glyph drawn twice at one spot (pdftotext keeps one)"
+_POPPLER_ONLY_ACTUALTEXT = "figure text PyMuPDF replaces by the figure's /ActualText"
+_POPPLER_ONLY_OFF_PAGE = "text outside the page box (PyMuPDF clips it)"
 
 
-def parse_pages_spec(spec: str, count: int) -> tuple[int, int]:
-    """'N' or 'N-M' into a 1-based inclusive (lo, hi)."""
-    if "-" in spec:
-        a, b = spec.split("-", 1)
-        lo, hi = int(a), int(b)
-    else:
-        lo = hi = int(spec)
-    if not (1 <= lo <= hi <= count):
-        raise ValueError(f"page range {spec!r} is outside 1..{count}")
-    return lo, hi
+class ParseError(RuntimeError):
+    """Bad arguments, or the manual is missing."""
 
 
-def run_pdftotext(manual: Path, lo: int, hi: int) -> list[str]:
-    """The range's page texts as poppler's pdftotext reads them.
-
-    One process for the whole range (not one per page); poppler separates
-    the pages with form feeds and ends the output with one.
-    """
-    binary = shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
-    out = subprocess.run(
-        [binary, "-f", str(lo), "-l", str(hi), "-enc", "UTF-8", str(manual), "-"],
-        capture_output=True,
-        check=True,
-    ).stdout.decode("utf-8")
-    texts = out.split("\f")
-    if texts and texts[-1] == "":
-        texts.pop()
-    if len(texts) != hi - lo + 1:
-        raise RuntimeError(f"pdftotext returned {len(texts)} pages, wanted {hi - lo + 1}")
-    return texts
-
-
-def claimed_lines(
-    page: pages.Page, roles: list[LineRole] | None, unit_id: str
-) -> list[verify.UnitLine]:
-    """The page's lines claimed by one unit, in reading order.
-
-    A number line contributes its text after the paragraph number (the
-    number itself is printed, never struck, and out of the unit's text);
-    every other line contributes its full and live text as-is.
-    """
-    if roles is None:
-        return []
-    out: list[verify.UnitLine] = []
-    for line, role in zip(page.lines, roles, strict=True):
-        if role.unit_id != unit_id or role.role not in ("number", "paragraph"):
-            continue
-        if role.role == "number" and line.live_text.startswith(line.text[:2]):
-            out.append(verify.UnitLine(line.text[2:], line.live_text[2:]))
-        else:
-            out.append(verify.UnitLine(line.text, line.live_text))
-    return out
-
-
-def render_overlay(
-    doc: pymupdf.Document,
-    index: int,
-    page: pages.Page,
-    roles: list[LineRole] | None,
-    units: list,
-    path: Path,
-) -> None:
-    """One overlay: the page at 100 DPI with the units' boxes on top.
-
-    The page is shown on an in-memory copy with an extra top margin holding
-    the legend, the vector marks (ptype boxes, sentence boxes, revision bars)
-    are drawn onto that copy, and the unassigned lines' 30%-alpha yellow
-    fill is blended into the render.
-    """
-    scale = DPI / 72
-    w, h = page.width, page.height
-    od = pymupdf.open()
-    op = od.new_page(width=w, height=h + LEGEND_MARGIN)
-    op.show_pdf_page(pymupdf.Rect(0, LEGEND_MARGIN, w, h + LEGEND_MARGIN), doc, index)
-    dy = LEGEND_MARGIN
-
-    for u in units:
-        color = PTYPE_COLORS.get(u.ptype, NO_PTYPe_COLOR)
-        for sp in u.spans:
-            if sp["page"] != index + 1:
-                continue
-            x0, y0, x1, y1 = sp["bbox"]
-            op.draw_rect(
-                pymupdf.Rect(x0, y0 + dy, x1, y1 + dy),
-                color=tuple(c / 255 for c in color),
-                width=1.5,
-            )
-            for sentence in u.sentences:
-                for ssp in sentence["spans"]:
-                    if ssp["page"] != index + 1:
-                        continue
-                    sx0, sy0, sx1, sy1 = ssp["bbox"]
-                    op.draw_rect(
-                        pymupdf.Rect(sx0, sy0 + dy, sx1, sy1 + dy),
-                        color=tuple(c / 255 for c in SENTENCE_COLOR),
-                        width=0.75,
-                    )
-    for rect in pages._revision_bar_rects(doc[index]):
-        op.draw_rect(
-            pymupdf.Rect(rect.x0, rect.y0 + dy, rect.x1, rect.y1 + dy),
-            color=(1.0, 0.0, 1.0),
-            fill=(1.0, 0.0, 1.0),
-        )
-
-    x = 8.0
-    for label, rgb, filled in (
-        ("Standard", PTYPE_COLORS["Standard"], True),
-        ("Guidance", PTYPE_COLORS["Guidance"], True),
-        ("Option", PTYPE_COLORS["Option"], True),
-        ("Support", PTYPE_COLORS["Support"], True),
-        ("Sentence", SENTENCE_COLOR, False),
-        ("Revision", REVISION_COLOR, True),
-        ("Unassigned", (255, 255, 178), True),
-    ):
-        c = tuple(ch / 255 for ch in rgb)
-        op.draw_rect(pymupdf.Rect(x, 5, x + 10, 15), color=c, fill=c if filled else None)
-        op.insert_text((x + 14, 13.5), label, fontsize=8, color=(0.2, 0.2, 0.2))
-        x += 14 + pymupdf.get_text_length(label, fontsize=8) + 10.0
-
-    unassigned_rects = []
-    if roles is not None:
-        for line, role in zip(page.lines, roles, strict=True):
-            if role.role in ("unassigned", "break"):
-                unassigned_rects.append(
-                    pymupdf.Rect(line.bbox[0], line.bbox[1] + dy, line.bbox[2], line.bbox[3] + dy)
-                )
-
-    pix = op.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
-    img = (
-        np.frombuffer(pix.samples_mv, dtype=np.uint8)
-        .reshape(pix.height, pix.stride)[:, : pix.width * pix.n]
-        .reshape(pix.height, pix.width, pix.n)
-    )
-    for r in unassigned_rects:
-        x0, y0 = int(r.x0 * scale), int(r.y0 * scale)
-        x1, y1 = max(int(r.x1 * scale), x0 + 1), max(int(r.y1 * scale), y0 + 1)
-        block = img[y0:y1, x0:x1].astype(np.float64)
-        img[y0:y1, x0:x1] = (
-            block * (1 - UNASSIGNED_ALPHA) + UNASSIGNED_FILL * UNASSIGNED_ALPHA
-        ).astype(np.uint8)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(pix.tobytes("png"))
-
-
-def fmt_duration(seconds: float) -> str:
-    m, s = divmod(int(seconds), 60)
-    return f"{m}m {s:02d}s" if m else f"{s}s"
-
-
-def build_report(
-    *,
-    manual_name: str,
-    page_count: int,
-    range_desc: str,
-    seed: int | None,
-    duration: float,
-    page_checks: list[verify.PageCheck],
-    role_pages_bad: int,
-    unit_checks: list[verify.UnitCheck],
-    units_checked: int,
-    bbox_findings: list[str],
-    spans_checked: int,
-    dup_ids: list[str],
-    heading_count: int,
-    missing_headings: list[tuple[int, str]],
-    empty_sections: list[tuple[str, str, bool]],
-    gap_rows: list[tuple[str, list[int]]],
-    poppler_diffs: list[verify.PopplerDiff],
-    unassigned_chars: dict[int, int],
-    labels: dict[int, str],
-    units: list,
-) -> str:
-    """report.md: the pass/fail table and counts on top, every failure below."""
-    n_pages = len(page_checks)
-    page_bad = [pc for pc in page_checks if not pc.ok]
-    unit_bad = [uc for uc in unit_checks if not uc.ok]
-    substring_bad = [uc for uc in unit_checks if uc.not_substring]
-    own_bad = [uc for uc in unit_checks if uc.not_in_own]
-    empty_deleted = sum(1 for _i, _t, d in empty_sections if d)
-    kinds = Counter(u.kind for u in units)
-    sentences = sum(len(u.sentences) for u in units)
-    texas = sum(1 for u in units if u.flags.get("texas_change"))
-    revised = sum(1 for u in units if u.flags.get("revised"))
-    deleted = sum(1 for u in units if u.flags.get("deleted"))
-
-    rows = [
-        (
-            "Page text = unit lines + headers + unassigned (per page)",
-            not page_bad,
-            f"{len(page_bad)} of {n_pages} pages differ",
-        ),
-        (
-            "Line roles partition the kept lines (self-check)",
-            role_pages_bad == 0,
-            f"{role_pages_bad} of {n_pages} pages differ",
-        ),
-        (
-            "Unit text lossless: text + struck = claimed lines (per unit)",
-            not unit_bad,
-            f"{len(unit_bad)} of {units_checked} units differ",
-        ),
-        (
-            "Unit text contiguous in the claimed lines, page by page",
-            not substring_bad,
-            f"{len(substring_bad)} units",
-        ),
-        (
-            "Bboxes inside their page (units and sentences)",
-            not bbox_findings,
-            f"{len(bbox_findings)} of {spans_checked} spans",
-        ),
-        ("Citation ids unique", not dup_ids, f"{len(dup_ids)} duplicated"),
-        (
-            "Every printed Section heading is a Section",
-            not missing_headings,
-            f"{len(missing_headings)} of {heading_count} headings without a section",
-        ),
-        (
-            "Every section has units or is listed below",
-            True,
-            f"{len(empty_sections)} sections without units ({empty_deleted} deleted)",
-        ),
-        (
-            "Paragraph numbers run 1..n (gaps are real in the manual)",
-            True,
-            f"{len(gap_rows)} sections with gaps",
-        ),
-        (
-            "pdftotext cross-check within max(10, 1% of the page's chars)",
-            not poppler_diffs,
-            f"{len(poppler_diffs)} of {n_pages} pages beyond tolerance",
-        ),
-    ]
-
-    out: list[str] = []
-    out.append("# Parse report")
-    out.append("")
-    out.append(
-        f"Manual: `{manual_name}` - {page_count:,} pages - checked: {range_desc}"
-        + (f" - overlay seed {seed}" if seed is not None else "")
-        + f" - run {fmt_duration(duration)}"
-    )
-    out.append("")
-    out.append("| Check | Result | Count |")
-    out.append("| --- | --- | --- |")
-    for name, ok, count in rows:
-        out.append(f"| {name} | {'PASS' if ok else 'FAIL'} | {count} |")
-    out.append("")
-    out.append(
-        "Units: "
-        + ", ".join(f"{n:,} {kind}" for kind, n in sorted(kinds.items()))
-        + f" - sentences: {sentences:,} - texas_change: {texas:,}"
-        + f" - revised: {revised:,} - deleted: {deleted:,}"
-    )
-    if unassigned_chars:
-        total = sum(unassigned_chars.values())
-        out.append(
-            f"Unassigned/break text not yet extracted (figures, tables, captions): "
-            f"{total:,} chars on {len(unassigned_chars):,} pages"
-        )
-    out.append("")
-
-    out.append("## Failures")
-    out.append("")
-    failures: list[str] = []
-    for pc in page_bad:
-        bit = f"page {verify.fmt_page(pc.page, pc.label)}: "
-        parts = []
-        if pc.only_own:
-            parts.append(f"only in the page text: {verify.describe(pc.only_own)}")
-        if pc.only_lines:
-            parts.append(f"only in the lines: {verify.describe(pc.only_lines)}")
-        failures.append(bit + "; ".join(parts))
-    for uc in unit_bad:
-        parts = []
-        if uc.only_text:
-            parts.append(f"in the text, in no claimed line: {verify.describe(uc.only_text)}")
-        if uc.only_lines:
-            parts.append(f"on the claimed lines, out of the text: {verify.describe(uc.only_lines)}")
-        if uc.first_gap is not None:
-            pg, ch, expect = uc.first_gap
-            parts.append(
-                f"order breaks on page {pg}: the line has {ch!r} where the text expects {expect!r}"
-            )
-        for pg in uc.not_substring:
-            parts.append(f"text not a contiguous run on page {pg}")
-        failures.append(f"{uc.unit_id}: " + "; ".join(parts))
-    failures.extend(bbox_findings)
-    failures.extend(f"duplicated id: {i}" for i in dup_ids)
-    failures.extend(
-        f"printed Section heading without a section: {sid} (page {pg + 1})"
-        for pg, sid in sorted(missing_headings)
-    )
-    if failures:
-        out.extend(f"- {f}" for f in sorted(failures))
-    else:
-        out.append("none")
-    out.append("")
-
-    if own_bad:
-        out.append("## Units whose text is not a substring of the page's own text (informational)")
-        out.append("")
-        out.append(
-            "Lines the unit does not claim - figure and table labels set between body "
-            "lines, and the 'Rev. 1' revision marks set as superscripts - interleave in "
-            "PyMuPDF's reading order, so a unit's text need not be contiguous in the "
-            "page's whole text. The pages, with how many units they affect:"
-        )
-        out.append("")
-        own_pages: Counter = Counter(pg for uc in own_bad for pg in uc.not_in_own)
-        for page_no, n in sorted(own_pages.items()):
-            label = labels.get(page_no - 1, "?")
-            out.append(f"- {verify.fmt_page(page_no, label)}: {n} units")
-        out.append("")
-
-    out.append("## Paragraph number gaps")
-    out.append("")
-    if gap_rows:
-        out.append("| Section | Missing numbers |")
-        out.append("| --- | --- |")
-        for sec_id, gaps in sorted(gap_rows):
-            out.append(f"| {sec_id} | {', '.join(map(str, gaps))} |")
-    else:
-        out.append("none")
-    out.append("")
-
-    out.append("## Sections without units")
-    out.append("")
-    if empty_sections:
-        out.append("| Section | Title | State |")
-        out.append("| --- | --- | --- |")
-        for sec_id, title, deleted_flag in sorted(empty_sections):
-            out.append(f"| {sec_id} | {title} | {'deleted' if deleted_flag else 'no units'} |")
-    else:
-        out.append("none")
-    out.append("")
-
-    out.append("## Pages with unassigned text")
-    out.append("")
-    if unassigned_chars:
-        total = sum(unassigned_chars.values())
-        top = sorted(unassigned_chars.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
-        out.append(f"{total:,} chars on {len(unassigned_chars):,} pages; the 20 heaviest:")
-        out.append("")
-        for index, n in top:
-            out.append(f"{verify.fmt_page(index + 1, labels[index])}: {n:,}")
-    else:
-        out.append("none")
-    out.append("")
-
-    out.append("## pdftotext differences beyond tolerance")
-    out.append("")
-    if poppler_diffs:
-        out.append(
-            "Tolerance: max(10, 1% of the page's character count). The two extractors "
-            "differ at glyph level (ligature boundaries, hidden white text), and poppler "
-            "reads duplicated figure layers twice where PyMuPDF reads them once, so the "
-            "listed pages are expected to be figure/table-heavy pages."
-        )
-        out.append("")
-        for d in sorted(poppler_diffs, key=lambda d: -d.diff):
-            out.append(
-                f"- page {verify.fmt_page(d.page, d.label)}: {d.diff} chars - "
-                f"only poppler: {verify.describe(d.only_poppler)}; "
-                f"only PyMuPDF: {verify.describe(d.only_own)}"
-            )
-    else:
-        out.append("none")
-    out.append("")
-    return "\n".join(out)
+def parse_pages(spec: str | None, count: int) -> range:
+    """A 1-based page range "N" or "N-M" (inclusive) as 0-based indexes; None means all."""
+    if not spec:
+        return range(count)
+    first, _, last = spec.partition("-")
+    try:
+        a, b = int(first), int(last or first)
+    except ValueError:
+        raise ParseError(f"--pages: expected N or N-M, got {spec!r}") from None
+    if not 1 <= a <= b <= count:
+        raise ParseError(f"--pages: {spec} is not within 1-{count}")
+    return range(a - 1, b)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--pages",
-        help="restrict the checks and the overlays to a page range, 'N' or 'N-M' (1-based)",
-    )
-    parser.add_argument(
-        "--seed", type=int, default=DEFAULT_SEED, help="seed for the random overlay pages"
-    )
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output directory")
-    parser.add_argument("--manual", type=Path, default=MANUAL, help="the manual PDF")
+    parser.add_argument("--pdf", type=Path, default=DEFAULT_PDF, help="the manual PDF")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output folder")
+    parser.add_argument("--pages", help="PDF pages to parse, 1-based: N or N-M (default all)")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="overlay sample seed")
     args = parser.parse_args(argv)
-
-    if not args.manual.is_file():
-        print(f"parse: the manual is not at {args.manual} (make fetch-manual)", file=sys.stderr)
-        return 1
     try:
-        doc = pymupdf.open(str(args.manual))
-    except pymupdf.FileDataError as exc:
-        print(f"parse: {exc}", file=sys.stderr)
-        return 1
+        report = run(args.pdf, args.out, args.pages, args.seed)
+    except ParseError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(report.summary())
+    return 0 if report.passed else 1
 
-    t0 = time.monotonic()
-    try:
-        count = doc.page_count
-        lo, hi = parse_pages_spec(args.pages, count) if args.pages else (1, count)
-        range_desc = "all pages" if (lo, hi) == (1, count) else f"pages {lo}-{hi}"
 
-        cache: dict[int, pages.Page] = {}
+@dataclasses.dataclass
+class Report:
+    out: Path
+    passed: bool
+    rows: list[tuple[str, str, str]]
+    seconds: float
 
-        def page_at(index: int) -> pages.Page:
-            if index not in cache:
-                cache[index] = pages.load_page(doc, index)
-            return cache[index]
+    def summary(self) -> str:
+        width = max(len(name) for name, _, _ in self.rows)
+        lines = [f"{name:<{width}}  {result:<7} {count}" for name, result, count in self.rows]
+        lines.append(f"{self.seconds:.0f} s; report: {self.out / 'report.md'}")
+        return "\n".join(lines)
 
-        sections = structure.load_sections(doc, page_cache=cache)
-        units, _unassigned, roles = extract_paragraphs_with_roles(doc, sections, page_cache=cache)
 
-        # --- per-page checks (check 1 and the role self-check) -------------
-        page_checks: list[verify.PageCheck] = []
-        role_pages_bad = 0
-        unassigned_chars: dict[int, int] = {}
-        own_texts: dict[int, str] = {}
-        for index in range(lo - 1, hi):
-            page = page_at(index)
-            own = doc[index].get_text()
-            own_texts[index + 1] = own
-            kept = [line.text for line in page.lines]
-            removed = [line.text for line in page.removed]
-            page_checks.append(verify.check_page_text(index + 1, page.label, own, kept, removed))
-            role_list = roles.get(index)
-            if role_list is None:  # outside every parse range: all lines skipped
-                by_role = {"skipped": kept}
-            else:
-                by_role = {r.role: [] for r in role_list}
-                for line, role in zip(page.lines, role_list, strict=True):
-                    by_role[role.role].append(line.text)
-                    if role.role in ("unassigned", "break"):
-                        n = len(verify.normalized_non_space(line.text))
-                        unassigned_chars[index] = unassigned_chars.get(index, 0) + n
-            a, b = verify.check_role_accounting(kept, by_role)
-            if a or b:
-                role_pages_bad += 1
+def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
+    """Parse, check, and write every output; return the top of the report."""
+    if not pdf.is_file():
+        raise ParseError(f"no manual at {pdf} (make fetch-manual)")
+    started = time.monotonic()
+    doc = pymupdf.open(pdf)
+    pages = parse_pages(pages_spec, len(doc))
+    sections = load_sections(doc)
+    extraction = extract_paragraphs_report(
+        doc, sections, pages=None if pages_spec is None else pages
+    )
+    walked = {acc.page for acc in extraction.lines}
+    accounts = {acc.page: acc for acc in extraction.lines}
+    for index in pages:
+        if index + 1 not in walked:
+            accounts[index + 1] = unparsed_lines(load_page(doc, index))
+    accounts = dict(sorted(accounts.items()))
+    page_texts = {index + 1: doc[index].get_text() for index in pages}
+    units = extraction.units
+    if pages_spec is None:
+        covered = sections
+    else:
+        covered = [s for s in sections if s.start_page in pages]
 
-        # --- per-unit checks (checks 1b, 3 and 4) ---------------------------
-        in_range = [
-            u for u in units if u.pdf_pages and lo <= min(u.pdf_pages) and max(u.pdf_pages) <= hi
+    checks = Checks(doc, pdf, pages, accounts, page_texts, units, extraction, covered)
+    out.mkdir(parents=True, exist_ok=True)
+    _write_units(out / "units.jsonl", units)
+    (out / "sections.json").write_text(
+        json.dumps([dataclasses.asdict(s) for s in sections], indent=1, ensure_ascii=False) + "\n"
+    )
+    overlay_pages = _overlay_sample(doc, sections, pages, seed)
+    draw_overlays(pdf, out / "overlays", overlay_pages, units, accounts)
+    seconds = time.monotonic() - started
+    text = checks.markdown(seconds, pages_spec, seed, overlay_pages)
+    (out / "report.md").write_text(text)
+    return Report(out, checks.passed, checks.rows(), seconds)
+
+
+def _write_units(path: Path, units: list[Unit]) -> None:
+    with path.open("w") as f:
+        for unit in units:
+            f.write(json.dumps(unit.to_json(), ensure_ascii=False) + "\n")
+
+
+# Checks
+
+
+class Checks:
+    """Every check run over one parse, and the report it makes."""
+
+    def __init__(
+        self,
+        doc: pymupdf.Document,
+        pdf: Path,
+        pages: range,
+        accounts: dict[int, PageLines],
+        page_texts: dict[int, str],
+        units: list[Unit],
+        extraction: Extraction,
+        sections: list[Section],
+    ):
+        norm = normalize_text
+        self.accounts = accounts
+        self.units = units
+        self.extraction = extraction
+        self.labels = {p: acc.label for p, acc in accounts.items()}
+        self.findings: dict[str, list[Finding]] = {}
+        for acc in accounts.values():
+            self._add(PAGE_MODEL, check_page_model(acc, page_texts[acc.page], norm))
+            self._add(ACCOUNTING, check_accounting(acc, norm))
+        self._add(LOSSLESS, check_lossless(units, accounts.values(), norm))
+        self._add(SUBSTRING, check_substrings(units, accounts.values(), norm))
+        self._add(PAGE_ORDER, check_page_order(units, page_texts, norm))
+        self._add(UNIQUE_IDS, check_unique_ids(units))
+        sizes = {p: (acc.width, acc.height) for p, acc in accounts.items()}
+        self._add(BBOXES, check_bboxes(units, sizes))
+        self.pdftotext = compare_with_pdftotext(doc, pdf, pages, page_texts)
+        if self.pdftotext is not None:
+            self._add(
+                PDFTOTEXT,
+                [
+                    Finding(
+                        PDFTOTEXT,
+                        c.page,
+                        "",
+                        "only in PyMuPDF "
+                        + (describe(Counter(), c.only_pymupdf) or "nothing")
+                        + "; only in pdftotext "
+                        + (describe(Counter(), c.only_poppler) or "nothing"),
+                    )
+                    for c in self.pdftotext
+                    if c.beyond_tolerance
+                ],
+            )
+        self.empty: list[EmptySection] = empty_sections(sections, units)
+        self.gaps: list[NumberGap] = number_gaps(units)
+        self.unextracted = {p: unextracted(acc, norm) for p, acc in accounts.items()}
+        self.body = {acc.page for acc in extraction.lines}
+
+    def _add(self, check: str, findings: list[Finding]) -> None:
+        self.findings.setdefault(check, []).extend(findings)
+
+    @property
+    def passed(self) -> bool:
+        return all(result != "FAIL" for _, result, _ in self.rows())
+
+    def rows(self) -> list[tuple[str, str, str]]:
+        """(check, PASS/FAIL/INFO/SKIPPED, count) for the table at the top of the report."""
+        f = self.findings
+        pages = len(self.accounts)
+
+        def failing(check: str, what: str, total: int) -> tuple[str, str, str]:
+            n = len({x.page for x in f[check]} if what == "pages" else f[check])
+            return (check, "FAIL" if n else "PASS", f"{n} of {total} {what}")
+
+        n_units = len(self.units)
+        rows = [
+            failing(PAGE_MODEL, "pages", pages),
+            failing(ACCOUNTING, "pages", pages),
+            failing(LOSSLESS, "units", n_units),
+            failing(SUBSTRING, "units", n_units),
         ]
-        unit_checks: list[verify.UnitCheck] = []
-        bbox_findings: list[str] = []
-        spans_checked = 0
-        for u in in_range:
-            pages_ev = [
-                (pg, claimed_lines(page_at(pg - 1), roles.get(pg - 1), u.id)) for pg in u.pdf_pages
+        if self.pdftotext is None:
+            rows.append((PDFTOTEXT, "SKIPPED", "pdftotext not found"))
+        else:
+            rows.append(failing(PDFTOTEXT, "pages", pages))
+        rows += [
+            failing(UNIQUE_IDS, "units", n_units),
+            failing(BBOXES, "boxes", sum(_box_count(u) for u in self.units)),
+        ]
+        dup = len(self.extraction.duplicates)
+        rows.append(
+            ("Paragraph numbers printed twice", "FAIL" if dup else "PASS", f"{dup} dropped")
+        )
+        problems = len(self.extraction.problems)
+        rows.append(("Extractor problems", "FAIL" if problems else "PASS", str(problems)))
+        deleted = sum(e.deleted for e in self.empty)
+        rows.append(
+            (
+                "Sections with no unit (listed)",
+                "INFO",
+                f"{len(self.empty)} ({deleted} deleted, {len(self.empty) - deleted} other)",
+            )
+        )
+        rows.append(("Paragraph-number gaps (listed)", "INFO", f"{len(self.gaps)} Sections"))
+        order = len(f[PAGE_ORDER])
+        rows.append((PAGE_ORDER, "INFO", f"{order} of {n_units} units not one run"))
+        waiting = sum(sum(v.values()) for v in self.unextracted.values())
+        with_text = sum(1 for v in self.unextracted.values() if sum(v.values()))
+        rows.append(
+            ("Text not in a unit yet (listed)", "INFO", f"{waiting} chars, {with_text} pages")
+        )
+        return rows
+
+    def ref(self, page: int | None) -> str:
+        if page is None:
+            return "-"
+        label = self.labels.get(page)
+        return f"{page} ({label})" if label else str(page)
+
+    def markdown(self, seconds: float, pages_spec: str | None, seed: int, overlays: list[int]):
+        units = self.units
+        sentences = sum(len(u.sentences or []) for u in units)
+        kinds = Counter(u.kind for u in units)
+        out = ["# Parse report", ""]
+        scope = f"PDF pages {pages_spec} only" if pages_spec else "the whole manual"
+        out.append(
+            f"Parsed {scope}: {len(self.accounts)} pages, {len(self.body)} of them body pages "
+            f"walked for paragraphs. Run time {seconds:.0f} s."
+        )
+        if pages_spec:
+            out.append(
+                "A page range starts inside a Section with no paragraph type, so units cut by "
+                "its edges, gaps and empty Sections near them are artefacts of the range."
+            )
+        out += ["", "| Check | Result | Count |", "| --- | --- | --- |"]
+        out += [f"| {name} | {result} | {count} |" for name, result, count in self.rows()]
+        out += ["", "| Totals | |", "| --- | --- |"]
+        for kind, n in sorted(kinds.items()):
+            out.append(f"| Units: {kind} | {n} |")
+        out.append(f"| Sentences | {sentences} |")
+        out.append(f"| Units with Texas changes (blue text) | {_count(units, 'texas_change')} |")
+        out.append(
+            "| Sentences with Texas changes | "
+            f"{sum(s.flags.texas_change for u in units for s in u.sentences or [])} |"
+        )
+        out.append(f"| Units revised (margin bar) | {_count(units, 'revised')} |")
+        out.append(f"| Units deleted (struck, DELETED) | {_count(units, 'deleted')} |")
+        out.append(f"| Units with struck text | {sum(bool(u.struck) for u in units)} |")
+        out.append(f"| Run time | {seconds:.0f} s |")
+        out += ["", _HOW_TO_READ, ""]
+
+        out += ["## Failures", ""]
+        failed = False
+        for check in (
+            PAGE_MODEL,
+            ACCOUNTING,
+            LOSSLESS,
+            SUBSTRING,
+            PDFTOTEXT,
+            UNIQUE_IDS,
+            BBOXES,
+        ):
+            findings = self.findings.get(check, [])
+            if findings:
+                failed = True
+                out += [f"### {check} ({len(findings)})", ""]
+                out += self._finding_lines(findings) + [""]
+        if self.extraction.duplicates:
+            failed = True
+            out += ["### Paragraph numbers printed twice (later copies dropped)", ""]
+            out += [f"- {d}" for d in self.extraction.duplicates] + [""]
+        if self.extraction.problems:
+            failed = True
+            out += ["### Extractor problems", ""]
+            out += [f"- {p}" for p in self.extraction.problems] + [""]
+        if not failed:
+            out += ["None.", ""]
+
+        out += ["## Lists", ""]
+        out += self._empty_sections() + self._gaps() + self._unextracted()
+        out += self._pdftotext_explained() + self._page_order()
+        if self.extraction.joins:
+            out += ["### Paragraphs continued beside a figure", ""]
+            out += [f"- {j}" for j in self.extraction.joins] + [""]
+        out += ["### Overlays", ""]
+        out.append(
+            f"overlays/page-<n>.png for PDF pages {', '.join(self.ref(p) for p in overlays)} "
+            f"(seed {seed}). Paragraph boxes by type: Standard red, Guidance amber, Option green, "
+            "Support grey; sentence boxes thin blue; revision bars magenta; unassigned lines "
+            "filled yellow."
+        )
+        out += ["", "### Line roles", ""]
+        out += [f"- `{role}`: {meaning}" for role, meaning in ROLES.items()]
+        return "\n".join(out) + "\n"
+
+    def _finding_lines(self, findings: list[Finding]) -> list[str]:
+        ordered = sorted(findings, key=lambda x: (x.page or 0, x.subject))
+        return [
+            f"- {self.ref(x.page)}" + (f" {x.subject}" if x.subject else "") + f": {x.detail}"
+            for x in ordered
+        ]
+
+    def _empty_sections(self) -> list[str]:
+        out = [f"### Sections with no unit ({len(self.empty)})", ""]
+        if not self.empty:
+            return out + ["None.", ""]
+        for e in self.empty:
+            mark = "deleted" if e.deleted else "no numbered paragraph"
+            out.append(f"- {e.id} {e.title}: {mark}")
+        return out + [""]
+
+    def _gaps(self) -> list[str]:
+        out = [f"### Paragraph-number gaps ({len(self.gaps)} Sections)", ""]
+        if not self.gaps:
+            return out + ["None.", ""]
+        for g in self.gaps:
+            note = f"missing {', '.join(map(str, g.missing))}" if g.missing else ""
+            if g.out_of_order:
+                note += ("; " if note else "") + "out of order"
+            out.append(f"- {g.section}: numbers {_runs(g.numbers)}; {note}")
+        return out + [""]
+
+    def _unextracted(self) -> list[str]:
+        rows = [(p, v) for p, v in self.unextracted.items() if sum(v.values()) and p in self.body]
+        outside = sum(sum(v.values()) for p, v in self.unextracted.items() if p not in self.body)
+        total = Counter()
+        for _, v in rows:
+            total.update(v)
+        out = [
+            "### Text not in a unit yet",
+            "",
+            f"Body pages: {sum(total.values())} characters on {len(rows)} pages "
+            f"({', '.join(f'{r} {total[r]}' for r in UNEXTRACTED_ROLES)}): figure and table "
+            "text, captions, titles and figure notes, which later units will claim. Pages "
+            f"outside the body (front matter, appendices): {outside} characters, not parsed. "
+            "Figure text that PyMuPDF does not see at all (a figure's /ActualText stands in for "
+            "it) is not counted here: see the pdftotext lists below.",
+            "",
+            "Pages with the most:",
+            "",
+        ]
+        top = sorted(rows, key=lambda r: (-sum(r[1].values()), r[0]))[:20]
+        out += [f"- {self.ref(p)}: {sum(v.values())}" for p, v in top]
+        out += ["", "Every body page with text not in a unit (unassigned / break / skipped):", ""]
+        out += [
+            f"- {self.ref(p)}: {' / '.join(str(v[r]) for r in UNEXTRACTED_ROLES)}" for p, v in rows
+        ]
+        return out + [""]
+
+    def _pdftotext_explained(self) -> list[str]:
+        if self.pdftotext is None:
+            return []
+        totals: Counter[str] = Counter()
+        actual: list[tuple[int, int]] = []
+        for c in self.pdftotext:
+            totals.update(c.explained)
+            if c.explained.get(_POPPLER_ONLY_ACTUALTEXT):
+                actual.append((c.page, c.explained[_POPPLER_ONLY_ACTUALTEXT]))
+        out = ["### pdftotext differences within tolerance", ""]
+        out += [f"- {reason}: {n} characters" for reason, n in sorted(totals.items())]
+        out += [
+            "",
+            f"Pages where a figure's /ActualText hides its text from PyMuPDF ({len(actual)}; "
+            "characters hidden):",
+            "",
+        ]
+        out += [f"- {self.ref(p)}: {n}" for p, n in actual]
+        return out + [""]
+
+    def _page_order(self) -> list[str]:
+        findings = self.findings.get(PAGE_ORDER, [])
+        out = [f"### {PAGE_ORDER}: not one run ({len(findings)}, informational)", ""]
+        if not findings:
+            return out + ["None.", ""]
+        return out + self._finding_lines(findings) + [""]
+
+
+_HOW_TO_READ = (
+    "Every character of a page's text (PyMuPDF) is in one of its lines; every line is split "
+    "into pieces with a role (listed at the end), and the pieces add up to the lines. A unit "
+    "is lossless when its text and struck fragments hold exactly the characters of the lines "
+    "it claimed, less its paragraph number. Non-space characters are compared, after the "
+    "normalizations in `parser/pages.py`. Pages are PDF pages (1-based), printed labels in "
+    "parentheses."
+)
+
+
+def _count(units: list[Unit], flag: str) -> int:
+    return sum(bool(getattr(u.flags, flag)) for u in units)
+
+
+def _box_count(unit: Unit) -> int:
+    return len(unit.spans) + sum(len(s.spans) for s in unit.sentences or [])
+
+
+def _runs(numbers: list[int]) -> str:
+    """1, 2, 3, 5 -> "1-3, 5"."""
+    out: list[str] = []
+    start = prev = None
+    for n in numbers + [None]:
+        if start is not None and (n is None or n != prev + 1):
+            out.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = None
+        if n is not None and start is None:
+            start = n
+        prev = n
+    return ", ".join(out)
+
+
+# pdftotext
+
+
+def compare_with_pdftotext(
+    doc: pymupdf.Document, pdf: Path, pages: range, page_texts: dict[int, str]
+) -> list[TextComparison] | None:
+    """PyMuPDF's text of each page against poppler's, or None when pdftotext is not installed.
+
+    Tolerated: a hyphen only PyMuPDF has (pdftotext joins a word split at a line end and drops
+    its hyphen); a glyph PyMuPDF reports twice at one spot (pdftotext merges overprinted
+    duplicates); and text only pdftotext has that PyMuPDF yields once told to ignore
+    /ActualText (MuPDF reports a figure's /ActualText, a single space, instead of the text drawn
+    in it) or not to clip to the page (some figures reach past the page edge).
+    """
+    exe = shutil.which("pdftotext")
+    if exe is None:
+        return None
+    first, last = pages.start + 1, pages.stop
+    cmd = [exe, "-f", str(first), "-l", str(last), "-enc", "UTF-8", str(pdf), "-"]
+    output = subprocess.run(cmd, capture_output=True, check=True).stdout.decode("utf-8")
+    poppler = split_pdftotext(output, len(pages))
+    norm = normalize_text
+    results = []
+    for index, theirs_text in zip(pages, poppler, strict=True):
+        ours = chars(page_texts[index + 1], norm)
+        theirs = chars(theirs_text, norm)
+        ours_extra: list[tuple[str, Counter[str]]] = [
+            (_PYMUPDF_ONLY_HYPHEN, Counter({"-": ours["-"]}))
+        ]
+        theirs_extra: list[tuple[str, Counter[str]]] = []
+        only_ours = ours - theirs
+        only_ours.pop("-", None)
+        if only_ours:
+            ours_extra.append((_PYMUPDF_ONLY_DUPLICATE, _duplicate_glyphs(doc[index])))
+        if theirs - ours:
+            flags = pymupdf.TEXTFLAGS_TEXT | pymupdf.TEXT_IGNORE_ACTUALTEXT
+            actual = chars(doc[index].get_text(flags=flags), norm)
+            unclipped = chars(doc[index].get_text(flags=flags & ~pymupdf.TEXT_MEDIABOX_CLIP), norm)
+            theirs_extra = [
+                (_POPPLER_ONLY_ACTUALTEXT, actual - ours),
+                (_POPPLER_ONLY_OFF_PAGE, unclipped - actual),
             ]
-            unit_checks.append(verify.check_unit_text(u.id, u.text, u.struck, pages_ev, own_texts))
-            spans = u.spans + [sp for s in u.sentences for sp in s["spans"]]
-            spans_checked += len(spans)
-            rects = {pg: (page_at(pg - 1).width, page_at(pg - 1).height) for pg in u.pdf_pages}
-            bbox_findings.extend(verify.check_bboxes(u.id, spans, rects))
+        results.append(compare_texts(index + 1, ours, theirs, ours_extra, theirs_extra))
+    return results
 
-        # --- coverage (check 3, whole document) ------------------------------
-        dup_ids = verify.duplicate_ids([u.id for u in units])
-        # Every printed Section heading on a body page is a Section: the scan
-        # covers the same body range load_sections minted from.
-        bookmark_starts = [s.start_page for s in sections if s.source == "bookmark"]
-        heading_hits = structure.printed_headings(
-            doc, min(bookmark_starts), max(bookmark_starts), page_cache=cache
+
+def _duplicate_glyphs(page: pymupdf.Page) -> Counter[str]:
+    """Characters PyMuPDF reports again at (nearly) the origin of the same character."""
+    seen: dict[str, list[tuple[float, float]]] = {}
+    dups: Counter[str] = Counter()
+    d = DUPLICATE_GLYPH_DISTANCE
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                for ch in span["chars"]:
+                    c = normalize_text(ch["c"])
+                    if not c.strip():
+                        continue
+                    x, y = ch["origin"]
+                    spots = seen.setdefault(c, [])
+                    if any(abs(x - sx) < d and abs(y - sy) < d for sx, sy in spots):
+                        dups[c] += 1
+                    else:
+                        spots.append((x, y))
+    return dups
+
+
+# Overlays
+
+
+def _overlay_sample(
+    doc: pymupdf.Document, sections: list[Section], pages: range, seed: int
+) -> list[int]:
+    """The fixed overlay pages in range, then a seeded sample of the other body pages."""
+    in_range = {i + 1 for i in pages}
+    fixed = [p for p in OVERLAY_PAGES if p in in_range]
+    body = [i + 1 for i in body_pages(doc, sections) if i + 1 in in_range and i + 1 not in fixed]
+    sample = random.Random(seed).sample(body, min(OVERLAY_SAMPLE, len(body)))
+    return fixed + sorted(sample)
+
+
+def draw_overlays(
+    pdf: Path, folder: Path, pages: list[int], units: list[Unit], accounts: dict[int, PageLines]
+) -> None:
+    """Render each page at 100 DPI with its boxes drawn over it and a legend above it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("page-*.png"):
+        old.unlink()
+    src = pymupdf.open(pdf)
+    by_page: dict[int, list[Unit]] = {}
+    for unit in units:
+        for p in unit.pdf_pages:
+            by_page.setdefault(p, []).append(unit)
+    for page in pages:
+        _overlay(src, page, by_page.get(page, []), accounts.get(page)).save(
+            folder / f"page-{page}.png"
         )
-        section_ids = {s.id for s in sections}
-        missing_headings = [(pg, sid) for pg, _y, sid in heading_hits if sid not in section_ids]
-        by_section: dict[str, list] = {}
-        for u in units:
-            by_section.setdefault(u.section, []).append(u)
-        empty_sections = [(s.id, s.title, s.deleted) for s in sections if s.id not in by_section]
-        gap_rows = [
-            (s.id, verify.number_gaps([u.number for u in by_section[s.id]]))
-            for s in sections
-            if s.id in by_section
-        ]
-        gap_rows = [(s, g) for s, g in gap_rows if g]
 
-        # --- pdftotext cross-check (check 2) ---------------------------------
-        poppler = run_pdftotext(args.manual, lo, hi)
-        poppler_diffs = [
-            d
-            for offset, index in enumerate(range(lo - 1, hi))
-            if (
-                d := verify.check_poppler(
-                    index + 1, page_at(index).label, own_texts[index + 1], poppler[offset]
-                )
+
+def _overlay(
+    src: pymupdf.Document, page: int, units: list[Unit], acc: PageLines | None
+) -> pymupdf.Pixmap:
+    original = src[page - 1]
+    width, height = original.rect.width, original.rect.height
+    m = LEGEND_HEIGHT
+    out = pymupdf.open()
+    canvas = out.new_page(width=width, height=height + m)
+    canvas.show_pdf_page(pymupdf.Rect(0, m, width, height + m), src, page - 1)
+
+    def rect(b) -> pymupdf.Rect:
+        return pymupdf.Rect(b[0], b[1] + m, b[2], b[3] + m)
+
+    for piece in acc.pieces if acc else []:
+        if piece.role == "unassigned":
+            canvas.draw_rect(
+                rect(piece.bbox), color=None, fill=UNASSIGNED_COLOR, fill_opacity=0.3, overlay=True
             )
-            is not None
-        ]
+    for x0, y0, x1, y1 in revision_bar_rects(original):
+        canvas.draw_rect(rect((x0 - 1, y0, x1 + 1, y1)), color=REVISION_COLOR, fill=REVISION_COLOR)
+    for unit in units:
+        color = PTYPE_COLORS.get(unit.ptype or "", NO_PTYPE_COLOR)
+        for region in unit.spans:
+            if region.page == page:
+                canvas.draw_rect(rect(region.bbox), color=color, width=1.2)
+        for sentence in unit.sentences or []:
+            for region in sentence.spans:
+                if region.page == page:
+                    canvas.draw_rect(rect(region.bbox), color=SENTENCE_COLOR, width=0.4)
 
-        # --- outputs ----------------------------------------------------------
-        args.out.mkdir(parents=True, exist_ok=True)
-        with (args.out / "units.jsonl").open("w") as f:
-            for u in units:
-                f.write(json.dumps(u.to_json(), ensure_ascii=False) + "\n")
-        (args.out / "sections.json").write_text(
-            json.dumps([dataclasses.asdict(s) for s in sections], ensure_ascii=False, indent=2)
-        )
-
-        overlay_pages = sorted(set(FIXED_OVERLAY_PAGES) & set(range(lo, hi + 1)))
-        pool = [p for p in range(lo, hi + 1) if p not in overlay_pages]
-        overlay_pages += sorted(
-            random.Random(args.seed).sample(pool, min(RANDOM_OVERLAY_PAGES, len(pool)))
-        )
-        for pg in overlay_pages:
-            render_overlay(
-                doc,
-                pg - 1,
-                page_at(pg - 1),
-                roles.get(pg - 1),
-                in_range,
-                args.out / "overlays" / f"page-{pg}.png",
-            )
-
-        report = build_report(
-            manual_name=args.manual.name,
-            page_count=count,
-            range_desc=range_desc,
-            seed=args.seed,
-            duration=time.monotonic() - t0,
-            page_checks=page_checks,
-            role_pages_bad=role_pages_bad,
-            unit_checks=unit_checks,
-            units_checked=len(unit_checks),
-            bbox_findings=bbox_findings,
-            spans_checked=spans_checked,
-            dup_ids=dup_ids,
-            heading_count=len(heading_hits),
-            missing_headings=missing_headings,
-            empty_sections=empty_sections,
-            gap_rows=gap_rows,
-            poppler_diffs=poppler_diffs,
-            unassigned_chars=unassigned_chars,
-            labels={index: page_at(index).label for index in range(lo - 1, hi)},
-            units=units,
-        )
-        (args.out / "report.md").write_text(report)
-
-        print(
-            f"parse: {len(units):,} units extracted, {hi - lo + 1:,} pages checked "
-            f"({range_desc}) in {fmt_duration(time.monotonic() - t0)} -> {args.out}"
-        )
-    finally:
-        doc.close()
-    return 0
+    legend = [(f"PDF page {page}:", (0, 0, 0))]
+    legend += [(name, PTYPE_COLORS[name]) for name in PTYPES]
+    legend += [
+        ("sentence", SENTENCE_COLOR),
+        ("revision bar", REVISION_COLOR),
+        ("unassigned (fill)", (0.75, 0.6, 0.0)),
+    ]
+    x = 6.0
+    for text, color in legend:
+        canvas.insert_text((x, m - 4.5), text, fontsize=8, fontname="helv", color=color)
+        x += pymupdf.get_text_length(text, fontname="helv", fontsize=8) + 10
+    return canvas.get_pixmap(dpi=OVERLAY_DPI)
 
 
 if __name__ == "__main__":

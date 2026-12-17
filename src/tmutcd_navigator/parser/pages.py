@@ -1,347 +1,383 @@
-"""Page model for the TMUTCD: one page as lines of styled spans, running headers moved aside."""
+"""Page model: one PDF page as lines of styled spans, with page furniture set aside (not lost).
+
+Text is kept exactly as PyMuPDF gives it; `normalize_text` is applied later by callers, and every
+rule it applies is listed in `NORMALIZATIONS`.
+"""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from os import PathLike
 
 import pymupdf
 
-from tmutcd_navigator.parser.text import NORMALIZATIONS, normalize_text  # noqa: F401
+type BBox = tuple[float, float, float, float]
+
+# Bands, in points from the page edges (every page is 612 x 792). Found by printing every line with
+# its bbox on index 128 (label 87) and the revised 4L.02 pages (index 866-868), then over all pages:
+# running headers lie within y 10.2-27.6 and body text starts at y >= 37.7.
+HEADER_BAND = 32.0
+# Running footers start at y >= 752.5 (height - 39.5); the lowest body line before them ends at
+# y ~ 751, but a few figure footnotes reach y 782, so the band alone never decides.
+FOOTER_BAND = 42.0
+# Margin "Rev. 1" labels sit at x <= 27.3 or x >= 579.7, revision bars at x 30-44 or 566-582; the
+# body column spans x 54-561.
+MARGIN_BAND = 50.0
+
+# Lines whose centres are this close (points) form one visual row, ordered left to right.
+ROW_TOLERANCE = 3.0
+
+# Revision bars are dark 1 pt stroked vertical lines. Texas-content bars (Section 1A.04A, Par. 6)
+# are ~4 pt wide, table borders 0.5-0.7 pt, so the width range separates them.
+REVISION_BAR_WIDTH = (0.8, 1.5)
+REVISION_BAR_MIN_HEIGHT = 5.0
+
+# Strike-through lines mark federal text that Texas deleted. Measured over the whole manual (PDF
+# pages 58 and 141 first): every strike is a stroked, single-segment horizontal line in the body
+# text colour #231F20, 0.54 pt wide in the table of contents and 1.05-1.26 pt in the body, that
+# crosses its characters at 50-52 % of their box height from the top. Underlines (the Section
+# 2B.24 title, dark and blue) sit at 88 %, below the band.
+STRIKE_BAND = (0.30, 0.75)
+STRIKE_WIDTH = (0.4, 1.5)
+# A strike runs over text from end to end: the characters under it cover at least this share of
+# its length. Figure lines that cross a label are mostly empty space: without this test 18,669
+# lines pass, with it 112, all of them strikes.
+STRIKE_MIN_COVER = 0.8
+
+_MONTH_YEAR = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November"
+    r"|December) \d{4}"
+)
+_EDITION = r"TMUTCD \d{4}(?: Revision \d+)?"
+
+# (name, pattern) for running headers and footers; each must match the whole line, and only a line
+# inside the header or footer band is tested.
+RUNNING_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("edition", re.compile(rf"(?:{_MONTH_YEAR} )?{_EDITION}")),
+    ("page number", re.compile(r"Page (?:\d+|TC-\d+|[ivxlcdm]+)")),
+    ("issue date", re.compile(_MONTH_YEAR)),
+    ("section range", re.compile(r"Sect\s*\.?\s*\d+[A-Z]\S*\s+to\s+(?:Sect\.\s*)?\d+[A-Z]\S*")),
+    ("table of contents footer", re.compile(r"Table of Contents")),
+    ("draft notice", re.compile(r"REVISION \d+ FINAL DRAFT FOR PUBLIC COMMENTS")),
+    # Appendix B is a browser printout of the FHWA Known Errors page.
+    ("printout timestamp", re.compile(r"\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2} [AP]M")),
+    ("printout title", re.compile(r"MUTCD .*Known Errors.* - FHWA - MUTCD")),
+    ("printout address", re.compile(r"https?://\S+")),
+    ("printout page count", re.compile(r"\d+/\d+")),
+]
+
+# (name, pattern) for labels in the side margins, tested only on lines outside the body column.
+MARGIN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("revision label", re.compile(r"Rev\. ?\d+")),
+]
+
+# (name, pattern, replacement), applied in order by `normalize_text`. Patterns are regular
+# expressions, written with escapes so no invisible character hides in the source.
+NORMALIZATIONS: list[tuple[str, str, str]] = [
+    ("control characters removed", r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", ""),
+    # PyMuPDF emits one space per extra letter inside a broken ligature's glyph box, so "Traffic"
+    # comes out as "Tra\ufb03  c" and "Buffer" as "Bu\ufb00 er".
+    (
+        "broken ligature ffi/ffl: two phantom spaces removed before a lowercase, hyphen or space",
+        r"(?<=[\ufb03\ufb04])  (?=[a-z\- ])",
+        "",
+    ),
+    (
+        "broken ligature ff/fi/fl: one phantom space removed before a lowercase, hyphen or space",
+        r"(?<=[\ufb00-\ufb02]) (?=[a-z\- ])",
+        "",
+    ),
+    ("ligature ff (U+FB00) -> ff", r"\ufb00", "ff"),
+    ("ligature fi (U+FB01) -> fi", r"\ufb01", "fi"),
+    ("ligature fl (U+FB02) -> fl", r"\ufb02", "fl"),
+    ("ligature ffi (U+FB03) -> ffi", r"\ufb03", "ffi"),
+    ("ligature ffl (U+FB04) -> ffl", r"\ufb04", "ffl"),
+    ("soft hyphen (U+00AD) removed", r"\u00ad", ""),
+    ("no-break space (U+00A0) -> space", r"\u00a0", " "),
+    (
+        "en, em, thin and hair spaces (U+2002/2003/2009/200A) -> space",
+        r"[\u2002\u2003\u2009\u200a]",
+        " ",
+    ),
+    ("non-breaking hyphen (U+2011) -> hyphen", r"\u2011", "-"),
+]
+
+_COMPILED_NORMALIZATIONS = [(re.compile(p), r) for _, p, r in NORMALIZATIONS]
+
+# PyMuPDF's span flags carry bold/italic for every body font; two figure fonts (Arial-Black,
+# HelveticaNeueLTPro-Bd) are bold by name only.
+_BOLD_NAME = re.compile(r"bold|black|heavy|-bd$|-hv$", re.IGNORECASE)
+_ITALIC_NAME = re.compile(r"ital|oblique", re.IGNORECASE)
+
+# Raw text: keep ligatures and whitespace as drawn, clip to the page, skip images.
+_TEXT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass
 class Span:
+    """A run of text in one font, size and colour."""
+
     text: str
-    bbox: tuple[float, float, float, float]
+    bbox: BBox
     font: str
     size: float
     bold: bool
     italic: bool
-    color: int
-    struck: bool = False
-    chars: list[tuple[str, tuple[float, float, float, float]]] | None = None
+    color: int  # sRGB as PyMuPDF gives it, e.g. 0x231F20
+    struck: bool = False  # printed with a line through it: deleted text, not in force
 
 
 @dataclass
 class Line:
+    """One line as PyMuPDF gives it; `text` is its spans' raw text joined, struck text included."""
+
     spans: list[Span]
-    bbox: tuple[float, float, float, float]
+    bbox: BBox
     text: str
 
     @property
     def live_text(self) -> str:
-        """The line's text without the struck spans (the full text stays in text)."""
-        return "".join(sp.text for sp in self.spans if not sp.struck)
+        """The line's text without its struck spans."""
+        return "".join(s.text for s in self.spans if not s.struck)
 
 
 @dataclass
 class Page:
-    index: int
-    label: str
+    """One page: body lines in reading order, and the page furniture moved to `removed`."""
+
+    index: int  # 0-based PDF page index
+    label: str  # printed page label, e.g. "87", "iii", "TC-26"
     width: float
     height: float
     lines: list[Line]
-    removed: list[Line]
-    revision_bars: list[tuple[float, float]]
+    removed: list[Line]  # running headers, footers and margin revision labels
+    revision_bars: list[tuple[float, float]]  # (y0, y1) of each margin revision bar
+    strikes: list[BBox] = field(default_factory=list)  # strike-through lines, as thin boxes
 
 
-# A line is dropped only when it sits in one of these margin bands AND matches a
-# running-header/footer pattern; a pattern alone never removes body text.
-# Bands measured on the pinned manual: header lines end at y1 <= 28.24 while the
-# first body line starts at y0 >= 40.33 (index 128); footers start at y0 >= H - 39.44,
-# and body content can dip to H - 54.9 (contents, figure captions), so the bottom
-# band cannot be widened without the pattern guard.
-TOP_BAND = 30.0
-BOTTOM_BAND = 40.0
-
-_MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
-HEADER_FOOTER_PATTERNS = (
-    re.compile(r"^TMUTCD 2025( Revision 1)?$"),
-    re.compile(r"^Page \S+$"),
-    re.compile(rf"^(?:{_MONTHS}) \d{{4}}$"),
-    re.compile(r"^Sect\.?\s*\d+[A-Z]\.\d+A?(?: to \d+[A-Z]\.\d+A?)?$"),
-    # The "Known Errors" appendix was printed from a browser: date stamp, page
-    # title and URL in the top band, page counter and URL in the bottom band.
-    re.compile(r"^\d{1,2}/\d{1,2}/\d{2}, \d{1,2}:\d{2} [AP]M$"),
-    re.compile(r"^MUTCD 11th Edition Known Errors As of .+ - FHWA - MUTCD$"),
-    re.compile(r"^https?://\S+$"),
-    re.compile(r"^\d+/\d+$"),
-)
-
-
-def open_manual(path) -> pymupdf.Document:
-    """Open the pinned manual PDF."""
+def open_manual(path: str | PathLike[str]) -> pymupdf.Document:
+    """Open the manual PDF."""
     return pymupdf.open(path)
 
 
-# content, so a mark only counts when a label sits beside it.
-_MARGIN_RIGHT = 555.0
-_MARGIN_LEFT = 65.0
-_REV_LABEL = "Rev.1"  # the label, spaces removed
-_BAR_X_GAP = (-12.0, 30.0)  # label-to-bar horizontal gap, measured in points
-_BAR_MIN_HEIGHT = 4.0
-_BAR_MIN_Y_OVERLAP = 2.0
-
-
-def _in_outer_margin(x0: float, x1: float) -> bool:
-    return x0 > _MARGIN_RIGHT or x1 < _MARGIN_LEFT
-
-
-def _revision_bar_rects(page: pymupdf.Page, drawings: list | None = None) -> list[pymupdf.Rect]:
-    labels = []
-    for block in page.get_text("dict")["blocks"]:
-        for ln in block.get("lines", []):
-            bbox = ln["bbox"]
-            text = "".join(sp["text"] for sp in ln["spans"])
-            if text.replace(" ", "") == _REV_LABEL and _in_outer_margin(bbox[0], bbox[2]):
-                labels.append(bbox)
-    if drawings is None:
-        drawings = page.get_drawings()
-    marks = []
-    for drawing in drawings:
-        for item in drawing["items"]:
-            if item[0] != "l":
-                continue
-            start, end = item[1], item[2]
-            if abs(start.x - end.x) > 1.0:
-                continue
-            x = start.x
-            y0, y1 = min(start.y, end.y), max(start.y, end.y)
-            if y1 - y0 < _BAR_MIN_HEIGHT or not _in_outer_margin(x, x):
-                continue
-            stroke = drawing.get("color")
-            if stroke is not None and max(stroke) >= 0.5:
-                continue
-            marks.append((x, y0, y1, float(drawing.get("width") or 1.0)))
-    rects = []
-    for lx0, ly0, lx1, ly1 in labels:
-        # Nearest candidate wins: figure borders at the text edge can sit within
-        # the gap window of a margin label, but the bar is always right beside it.
-        best = None
-        for mx, my0, my1, width in marks:
-            y_overlap = min(my1, ly1) - max(my0, ly0)
-            x_gap = lx0 - mx if mx < lx0 else mx - lx1
-            if _BAR_X_GAP[0] <= x_gap <= _BAR_X_GAP[1] and y_overlap > _BAR_MIN_Y_OVERLAP:
-                if best is None or x_gap < best[0]:
-                    best = (x_gap, mx, my0, my1, width)
-        if best is not None:
-            _gap, mx, my0, my1, width = best
-            rects.append(pymupdf.Rect(mx - width / 2, my0, mx + width / 2, my1))
-    return sorted(set(rects), key=lambda r: r.y0)
-
-
-def _revision_bars(page: pymupdf.Page, drawings: list | None = None) -> list[tuple[float, float]]:
-    return [(float(r.y0), float(r.y1)) for r in _revision_bar_rects(page, drawings)]
-
-
-# A strike is a thin horizontal segment in the manual's ink colours - the near
-# black of the body text (#231f20) or the Texas-change blue (#005cab) - running
-# through the middle of a text line (measured at ~52% of the line height; the
-# underlines of live inserted text sit near the baseline, ~88%). Figure borders,
-# table rules and dimension leaders use other colours or none, and a segment
-# painted over by a fill drawn later in the content stream (a reverted strike)
-# is not visible, so neither counts.
-_STRIKE_BAND = (0.30, 0.75)  # of the line/char height, measured from the top
-_STRIKE_FIT_TOL = 3.0  # a real strike fits its struck text to well under a point
-
-
-def _is_strike_ink(color) -> bool:
-    r, g, b = color
-    dark = max(r, g, b) < 0.5 and (max(r, g, b) - min(r, g, b)) < 0.25
-    blue = b > 0.5 and b > r + 0.4 and b > g + 0.2
-    return dark or blue
-
-
-def _strike_candidates(drawings: list) -> list[tuple[float, float, float, int]]:
-    """Horizontal strike segments as (x0, x1, y, drawing index)."""
-    out: list[tuple[float, float, float, int]] = []
-    for i, drawing in enumerate(drawings):
-        stroke = drawing.get("color")
-        if stroke is not None and _is_strike_ink(stroke):
-            for item in drawing["items"]:
-                if item[0] != "l":
-                    continue
-                a, b = item[1], item[2]
-                if abs(a.y - b.y) <= 1.0 and abs(a.x - b.x) > 5.0:
-                    out.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2, i))
-        fill = drawing.get("fill")
-        if fill is not None and _is_strike_ink(fill):
-            for item in drawing["items"]:
-                if item[0] != "re":
-                    continue
-                r = item[1]
-                if 0 < r.height <= 3.0 and r.width > 5.0:
-                    out.append((float(r.x0), float(r.x1), (float(r.y0) + float(r.y1)) / 2, i))
-    return out
-
-
-def _fill_rects(drawings: list) -> list[tuple]:
-    """Every filled rect with its drawing index: a later fill paints over earlier lines."""
-    out: list[tuple] = []
-    for i, drawing in enumerate(drawings):
-        if drawing.get("fill") is None:
-            continue
-        for item in drawing["items"]:
-            if item[0] == "re":
-                out.append((item[1], i))
-    return out
-
-
-def _char_struck_at(cb: tuple, x0: float, x1: float, y: float) -> bool:
-    """True when the strike at y runs through the middle of the char box."""
-    ch = cb[3] - cb[1]
-    if ch <= 0:
-        return False
-    cx = (cb[0] + cb[2]) / 2
-    return x0 <= cx <= x1 and cb[1] + _STRIKE_BAND[0] * ch <= y <= cb[1] + _STRIKE_BAND[1] * ch
-
-
-def _mark_struck(lines: list[Line], candidates: list, fillers: list) -> None:
-    """Split each line's spans at strike boundaries, setting Span.struck.
-
-    A character is struck when its x-centre sits under a candidate whose y is
-    in the character's middle band; the candidate must fit the text it strikes
-    (figure leaders run far past their labels) and must not be occluded by a
-    fill drawn after it. A span ends up wholly struck or wholly live.
-    """
-    for line in lines:
-        if not line.spans or any(sp.chars is None for sp in line.spans):
-            continue
-        bbox = line.bbox
-        h = bbox[3] - bbox[1]
-        if h <= 0:
-            continue
-        lo = bbox[1] + _STRIKE_BAND[0] * h
-        hi = bbox[1] + _STRIKE_BAND[1] * h
-        rel = [c for c in candidates if lo <= c[2] <= hi and c[1] > bbox[0] and c[0] < bbox[2]]
-        if not rel:
-            continue
-        boxes = [cb for sp in line.spans for _ch, cb in sp.chars]
-        flags = [False] * len(boxes)
-        for x0, x1, y, di in rel:
-            hit = [
-                i
-                for i, cb in enumerate(boxes)
-                if _char_struck_at(cb, x0, x1, y)
-                and not any(
-                    fi > di and r.x0 <= (cb[0] + cb[2]) / 2 <= r.x1 and r.y0 <= y <= r.y1
-                    for r, fi in fillers
-                )
-            ]
-            if not hit:
-                continue
-            overhang = max(min(boxes[i][0] for i in hit) - x0, x1 - max(boxes[i][2] for i in hit))
-            if overhang > _STRIKE_FIT_TOL:
-                continue
-            for i in hit:
-                flags[i] = True
-        if not any(flags):
-            continue
-        pos = 0
-        new_spans: list[Span] = []
-        for sp in line.spans:
-            n = len(sp.chars)
-            k = 0
-            while k < n:
-                state = flags[pos + k]
-                j = k
-                while j + 1 < n and flags[pos + j + 1] == state:
-                    j += 1
-                if k == 0 and j == n - 1:
-                    sp.struck = state
-                    new_spans.append(sp)
-                else:
-                    run = sp.chars[k : j + 1]
-                    boxes = [cb for _ch, cb in run]
-                    new_spans.append(
-                        Span(
-                            text="".join(ch for ch, _cb in run),
-                            bbox=(
-                                min(b[0] for b in boxes),
-                                min(b[1] for b in boxes),
-                                max(b[2] for b in boxes),
-                                max(b[3] for b in boxes),
-                            ),
-                            font=sp.font,
-                            size=sp.size,
-                            bold=sp.bold,
-                            italic=sp.italic,
-                            color=sp.color,
-                            struck=state,
-                            chars=run,
-                        )
-                    )
-                k = j + 1
-            pos += n
-        line.spans = new_spans
-
-
-def _line_from_dict(ln: dict) -> Line:
-    # Bold/italic come from the span flags: across all 1,304 pages they agree with
-    # the font names, including "Bd"/"Hv" abbreviations the names do not reveal.
-    spans = []
-    for sp in ln["spans"]:
-        chars = [(c["c"], tuple(float(v) for v in c["bbox"])) for c in sp.get("chars", [])]
-        spans.append(
-            Span(
-                text="".join(ch for ch, _bbox in chars),
-                bbox=tuple(sp["bbox"]),
-                font=sp["font"],
-                size=float(sp["size"]),
-                bold=bool(sp["flags"] & 16),
-                italic=bool(sp["flags"] & 2),
-                color=int(sp["color"]),
-                chars=chars or None,
-            )
-        )
-    return Line(spans=spans, bbox=tuple(ln["bbox"]), text="".join(sp.text for sp in spans))
-
-
-def _is_header_footer(line: Line, height: float) -> bool:
-    # Inverted bboxes (upside-down browser chrome) are handled: y1 is the top edge
-    # and y0 the bottom edge in either orientation.
-    y0, y1 = line.bbox[1], line.bbox[3]
-    if not (y1 <= TOP_BAND or y0 >= height - BOTTOM_BAND):
-        return False
-    text = "".join(ch for ch in line.text if ch >= " ").strip()
-    return any(rx.match(text) for rx in HEADER_FOOTER_PATTERNS)
-
-
-def _is_blue(color: int) -> bool:
-    """True for the Texas-change blues and their antialiased blends.
-
-    Values seen in the manual: #005cab (most of them), #0000ff, #1e5e9e,
-    #1057a8, #0056a9, and blends around them (#005caa, #0d5dab, #1159a7,
-    #3853a4, ...). The blue channel dominates the red and green channels.
-    """
-    r = (color >> 16) & 0xFF
-    g = (color >> 8) & 0xFF
-    b = color & 0xFF
-    return b >= 0x80 and b > r + 0x40 and b > g + 0x20
-
-
 def load_page(doc: pymupdf.Document, index: int) -> Page:
-    """Load one page: kept lines in reading order, headers/footers in removed.
-
-    Spans carry their characters' boxes so that strike-through detection can
-    split them; a span is wholly struck or wholly live.
-    """
-    page = doc[index]
-    drawings = page.get_drawings()
+    """Load page `index` (0-based) as styled lines, with headers and footers set aside."""
+    pdf_page = doc[index]
+    width, height = pdf_page.rect.width, pdf_page.rect.height
+    drawings = pdf_page.get_drawings()
+    blocks = pdf_page.get_text("rawdict", flags=_TEXT_FLAGS)["blocks"]
+    strikes = _strikes(drawings, blocks)
     lines: list[Line] = []
     removed: list[Line] = []
-    for block in page.get_text("rawdict")["blocks"]:
-        for ln in block.get("lines", []):
-            line = _line_from_dict(ln)
-            if not line.text.strip():
-                continue
-            (removed if _is_header_footer(line, page.rect.height) else lines).append(line)
-    _mark_struck(lines, _strike_candidates(drawings), _fill_rects(drawings))
+    for line in _reading_order(_extract_lines(blocks, strikes)):
+        (removed if _is_furniture(line, width, height) else lines).append(line)
     return Page(
         index=index,
-        label=page.get_label(),
-        width=float(page.rect.width),
-        height=float(page.rect.height),
+        label=pdf_page.get_label(),
+        width=width,
+        height=height,
         lines=lines,
         removed=removed,
-        revision_bars=_revision_bars(page, drawings),
+        revision_bars=[(y0, y1) for _, y0, _, y1 in _revision_bars(drawings, width)],
+        strikes=strikes,
     )
+
+
+def revision_bar_rects(pdf_page: pymupdf.Page) -> list[BBox]:
+    """The revision bars in the side margins of a page, top to bottom, as (x0, y0, x1, y1)."""
+    return _revision_bars(pdf_page.get_drawings(), pdf_page.rect.width)
+
+
+def strike_rects(pdf_page: pymupdf.Page) -> list[BBox]:
+    """The strike-through lines of a page, top to bottom, as thin (x0, y0, x1, y1) boxes."""
+    blocks = pdf_page.get_text("rawdict", flags=_TEXT_FLAGS)["blocks"]
+    return _strikes(pdf_page.get_drawings(), blocks)
+
+
+def is_struck(char_bbox: BBox, strikes: list[BBox]) -> bool:
+    """Whether a character is struck: its x-centre lies under a strike that crosses its middle."""
+    x0, y0, x1, y1 = char_bbox
+    if y1 <= y0:
+        return False
+    xc = (x0 + x1) / 2
+    for sx0, sy0, sx1, sy1 in strikes:
+        if sx0 <= xc <= sx1:
+            fraction = ((sy0 + sy1) / 2 - y0) / (y1 - y0)
+            if STRIKE_BAND[0] <= fraction <= STRIKE_BAND[1]:
+                return True
+    return False
+
+
+def _revision_bars(drawings: list[dict], width: float) -> list[BBox]:
+    filled = [d["rect"] for d in drawings if d.get("fill") is not None]
+    bars: list[BBox] = []
+    for d in drawings:
+        if "s" not in d["type"] or len(d["items"]) != 1 or d["items"][0][0] != "l":
+            continue
+        color = d.get("color")
+        stroke = d.get("width") or 0.0
+        if color is None or max(color) > 0.5:
+            continue
+        if not REVISION_BAR_WIDTH[0] <= stroke <= REVISION_BAR_WIDTH[1]:
+            continue
+        p1, p2 = d["items"][0][1], d["items"][0][2]
+        if abs(p1.x - p2.x) > 0.5:
+            continue
+        x = (p1.x + p2.x) / 2
+        y0, y1 = sorted((p1.y, p2.y))
+        if y1 - y0 < REVISION_BAR_MIN_HEIGHT:
+            continue
+        if not (0 <= x <= MARGIN_BAND or width - MARGIN_BAND <= x <= width):
+            continue
+        # A line along the edge of a filled shape is part of a figure (e.g. a signal head).
+        if any(
+            (abs(r.x0 - x) <= 1 or abs(r.x1 - x) <= 1) and r.y0 < y1 and r.y1 > y0 for r in filled
+        ):
+            continue
+        bars.append((x - stroke / 2, y0, x + stroke / 2, y1))
+    return sorted(bars, key=lambda b: (b[1], b[0]))
+
+
+def normalize_text(s: str) -> str:
+    """Apply every rule in `NORMALIZATIONS`, in order."""
+    for pattern, replacement in _COMPILED_NORMALIZATIONS:
+        s = pattern.sub(replacement, s)
+    return s
+
+
+def _strikes(drawings: list[dict], blocks: list[dict]) -> list[BBox]:
+    """Strike-through lines: thin dark or blue horizontal strokes over the middle of text."""
+    candidates: list[BBox] = []
+    for d in drawings:
+        if d["type"] != "s" or len(d["items"]) != 1 or d["items"][0][0] != "l":
+            continue
+        color = d.get("color")
+        stroke = d.get("width") or 0.0
+        if color is None or not STRIKE_WIDTH[0] <= stroke <= STRIKE_WIDTH[1]:
+            continue
+        if not (max(color) <= 0.5 or is_blue(_rgb(color))):
+            continue
+        p1, p2 = d["items"][0][1], d["items"][0][2]
+        if abs(p1.y - p2.y) > 0.5 or abs(p1.x - p2.x) < 2.0:
+            continue
+        y = (p1.y + p2.y) / 2
+        candidates.append((min(p1.x, p2.x), y - stroke / 2, max(p1.x, p2.x), y + stroke / 2))
+    if not candidates:
+        return []
+    lines = [line for block in blocks for line in block.get("lines", [])]
+    strikes = []
+    for strike in candidates:
+        x0, sy0, x1, sy1 = strike
+        y = (sy0 + sy1) / 2
+        under: list[tuple[float, float]] = []
+        for line in lines:
+            lx0, ly0, lx1, ly1 = line["bbox"]
+            if not (ly0 < y < ly1 and lx0 < x1 and lx1 > x0):
+                continue
+            for span in line["spans"]:
+                for ch in span["chars"]:
+                    b = ch["bbox"]
+                    if is_struck(b, [strike]):
+                        under.append((max(b[0], x0), min(b[2], x1)))
+        under.sort()
+        covered, reach = 0.0, x0
+        for a, b in under:
+            if b > reach:
+                covered += b - max(a, reach)
+                reach = b
+        if covered >= STRIKE_MIN_COVER * (x1 - x0):
+            strikes.append(strike)
+    return sorted(strikes, key=lambda b: (b[1], b[0]))
+
+
+def is_blue(color: int) -> bool:
+    """Whether an sRGB colour is one of the Texas blues: blue clearly dominates red and green."""
+    r, g, b = (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF
+    return b >= 0x80 and b - r >= 0x50 and b - g >= 0x30
+
+
+def _rgb(color: tuple[float, ...]) -> int:
+    """A PyMuPDF drawing colour (0-1 floats, RGB or grey) as a 0xRRGGBB integer."""
+    if len(color) == 1:
+        color = color * 3
+    if len(color) != 3:
+        return 0
+    r, g, b = (round(max(0.0, min(1.0, c)) * 255) for c in color)
+    return (r << 16) | (g << 8) | b
+
+
+def _extract_lines(blocks: list[dict], strikes: list[BBox]) -> list[Line]:
+    lines: list[Line] = []
+    for block in blocks:
+        for raw in block.get("lines", []):
+            spans = [piece for s in raw["spans"] for piece in _spans(s, strikes)]
+            text = "".join(s.text for s in spans)
+            if not text.strip():
+                continue
+            lines.append(Line(spans=spans, bbox=tuple(raw["bbox"]), text=text))
+    return lines
+
+
+def _spans(raw: dict, strikes: list[BBox]) -> list[Span]:
+    """One raw span as Spans, split where a strike starts or ends: each is wholly struck or not."""
+    font, flags = raw["font"], raw["flags"]
+    chars = raw["chars"]
+
+    def span(text: str, bbox: BBox, struck: bool) -> Span:
+        return Span(
+            text=text,
+            bbox=bbox,
+            font=font,
+            size=raw["size"],
+            bold=bool(flags & pymupdf.TEXT_FONT_BOLD) or bool(_BOLD_NAME.search(font)),
+            italic=bool(flags & pymupdf.TEXT_FONT_ITALIC) or bool(_ITALIC_NAME.search(font)),
+            color=raw["color"],
+            struck=struck,
+        )
+
+    text = "".join(ch["c"] for ch in chars)
+    bbox = tuple(raw["bbox"])
+    marks = [bool(strikes) and is_struck(tuple(ch["bbox"]), strikes) for ch in chars]
+    if not any(marks):
+        return [span(text, bbox, False)]
+    if all(marks):
+        return [span(text, bbox, True)]
+    pieces: list[Span] = []
+    start = 0
+    for i in range(1, len(chars) + 1):
+        if i == len(chars) or marks[i] != marks[start]:
+            group = chars[start:i]
+            x0 = group[0]["bbox"][0] if start else bbox[0]
+            x1 = group[-1]["bbox"][2] if i < len(chars) else bbox[2]
+            piece = "".join(ch["c"] for ch in group)
+            pieces.append(span(piece, (x0, bbox[1], x1, bbox[3]), marks[start]))
+            start = i
+    return pieces
+
+
+def _reading_order(lines: list[Line]) -> list[Line]:
+    """Top to bottom by row, left to right within a row."""
+
+    def centre(line: Line) -> float:
+        return (line.bbox[1] + line.bbox[3]) / 2
+
+    rows: list[tuple[float, list[Line]]] = []
+    for line in sorted(lines, key=lambda ln: (centre(ln), ln.bbox[0])):
+        if rows and centre(line) - rows[-1][0] <= ROW_TOLERANCE:
+            rows[-1][1].append(line)
+        else:
+            rows.append((centre(line), [line]))
+    return [line for _, row in rows for line in sorted(row, key=lambda ln: ln.bbox[0])]
+
+
+def _is_furniture(line: Line, width: float, height: float) -> bool:
+    """A running header/footer or margin label: inside its band and matching a pattern."""
+    x0, y0, x1, y1 = line.bbox
+    text = _CONTROL.sub("", line.text).strip()
+    if y1 <= HEADER_BAND or y0 >= height - FOOTER_BAND:
+        if any(p.fullmatch(text) for _, p in RUNNING_PATTERNS):
+            return True
+    if x1 <= MARGIN_BAND or x0 >= width - MARGIN_BAND:
+        return any(p.fullmatch(text) for _, p in MARGIN_PATTERNS)
+    return False
