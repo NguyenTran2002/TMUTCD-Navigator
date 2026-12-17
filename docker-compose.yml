@@ -9,9 +9,14 @@ services:
       dockerfile: docker/api.Dockerfile
     environment:
       PORT: "8000"
+      TMUTCD_DATA_DIR: /app/data
+      CHAT_MODE: fake
     env_file:
-      - path: .env
+      # make up ENV_FILE=../.secrets/tmutcd.env selects the file; .env when unset
+      - path: ${ENV_FILE:-.env}
         required: false
+    volumes:
+      - ./data:/app/data:ro
     healthcheck:
       test:
         - CMD

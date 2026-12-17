@@ -1,0 +1,74 @@
+{
+  "name": "not_found",
+  "triggers": ["helicopter", "drone", "parking garage"],
+  "events": [
+    {"delay_ms": 0, "event": {"type": "run_started"}},
+    {
+      "delay_ms": 300,
+      "event": {
+        "type": "step",
+        "step_id": "step-1",
+        "parent_id": null,
+        "kind": "tool",
+        "title": "Keyword search: helicopter, drone, parking garage",
+        "status": "running"
+      }
+    },
+    {
+      "delay_ms": 900,
+      "event": {
+        "type": "step",
+        "step_id": "step-1",
+        "parent_id": null,
+        "kind": "tool",
+        "title": "Keyword search: helicopter, drone, parking garage",
+        "status": "done",
+        "detail": "No matching sections"
+      }
+    },
+    {
+      "delay_ms": 500,
+      "event": {
+        "type": "step",
+        "step_id": "step-2",
+        "parent_id": null,
+        "kind": "note",
+        "title": "Checking the manual's scope",
+        "status": "running"
+      }
+    },
+    {
+      "delay_ms": 400,
+      "event": {
+        "type": "step",
+        "step_id": "step-2",
+        "parent_id": null,
+        "kind": "note",
+        "title": "Checking the manual's scope",
+        "status": "done",
+        "detail": "Roadway signs, signals and markings only"
+      }
+    },
+    {
+      "delay_ms": 400,
+      "event": {
+        "type": "answer_delta",
+        "text": "The manual does not say anything about helicopter or drone parking garages. "
+      }
+    },
+    {
+      "delay_ms": 250,
+      "event": {
+        "type": "answer_delta",
+        "text": "The Texas MUTCD covers signs, signals and pavement markings for surface roadways; that kind of design is outside its scope, so there is no citation to point to."
+      }
+    },
+    {
+      "delay_ms": 200,
+      "event": {
+        "type": "done",
+        "usage": {"input_tokens": 1980, "output_tokens": 96, "cost_usd": 0.0152}
+      }
+    }
+  ]
+}

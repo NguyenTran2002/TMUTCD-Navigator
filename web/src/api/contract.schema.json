@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "contract_version": "v0",
+  "chat_event": {
+    "$defs": {
+      "AnswerDelta": {
+        "description": "A piece of the answer as it is written; may carry [[id]] citation markers.",
+        "properties": {
+          "type": {
+            "const": "answer_delta",
+            "title": "Type",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "title": "AnswerDelta",
+        "type": "object"
+      },
+      "Citation": {
+        "description": "One citation resolved to real manual content, one per cited id.",
+        "properties": {
+          "type": {
+            "const": "citation",
+            "title": "Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "ptype": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ptype"
+          },
+          "page_label": {
+            "title": "Page Label",
+            "type": "string"
+          },
+          "pdf_page": {
+            "title": "Pdf Page",
+            "type": "integer"
+          },
+          "spans": {
+            "items": {
+              "$ref": "#/$defs/Span"
+            },
+            "title": "Spans",
+            "type": "array"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "label",
+          "ptype",
+          "page_label",
+          "pdf_page",
+          "spans",
+          "text"
+        ],
+        "title": "Citation",
+        "type": "object"
+      },
+      "Done": {
+        "description": "The run finished.",
+        "properties": {
+          "type": {
+            "const": "done",
+            "title": "Type",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/$defs/Usage"
+          }
+        },
+        "required": [
+          "type",
+          "usage"
+        ],
+        "title": "Done",
+        "type": "object"
+      },
+      "ErrorEvent": {
+        "description": "The run failed; the stream ends with this event.",
+        "properties": {
+          "type": {
+            "const": "error",
+            "title": "Type",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ],
+        "title": "ErrorEvent",
+        "type": "object"
+      },
+      "RunStarted": {
+        "description": "One chat run, identified by a fresh id per request.",
+        "properties": {
+          "type": {
+            "const": "run_started",
+            "title": "Type",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "run_id"
+        ],
+        "title": "RunStarted",
+        "type": "object"
+      },
+      "Span": {
+        "description": "Where a cited chunk sits in the PDF: 1-based page and a box in PDF points.",
+        "properties": {
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "bbox": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Bbox",
+            "type": "array"
+          }
+        },
+        "required": [
+          "page",
+          "bbox"
+        ],
+        "title": "Span",
+        "type": "object"
+      },
+      "Step": {
+        "description": "One unit of work while the answer is produced.\n\nTool calls and subagent lanes both fit here: a subagent lane carries a\nparent_id, plain remarks carry kind=\"note\".",
+        "properties": {
+          "type": {
+            "const": "step",
+            "title": "Type",
+            "type": "string"
+          },
+          "step_id": {
+            "title": "Step Id",
+            "type": "string"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Id"
+          },
+          "kind": {
+            "enum": [
+              "tool",
+              "subagent",
+              "note"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "done",
+              "error"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail"
+          }
+        },
+        "required": [
+          "type",
+          "step_id",
+          "parent_id",
+          "kind",
+          "title",
+          "status"
+        ],
+        "title": "Step",
+        "type": "object"
+      },
+      "Usage": {
+        "description": "Token usage and cost of one chat run.",
+        "properties": {
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "cost_usd": {
+            "title": "Cost Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "cost_usd"
+        ],
+        "title": "Usage",
+        "type": "object"
+      }
+    },
+    "anyOf": [
+      {
+        "$ref": "#/$defs/RunStarted"
+      },
+      {
+        "$ref": "#/$defs/Step"
+      },
+      {
+        "$ref": "#/$defs/AnswerDelta"
+      },
+      {
+        "$ref": "#/$defs/Citation"
+      },
+      {
+        "$ref": "#/$defs/Done"
+      },
+      {
+        "$ref": "#/$defs/ErrorEvent"
+      }
+    ]
+  },
+  "chat_request": {
+    "$defs": {
+      "ChatMessage": {
+        "properties": {
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Image"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "ChatMessage",
+        "type": "object"
+      }
+    },
+    "properties": {
+      "messages": {
+        "items": {
+          "$ref": "#/$defs/ChatMessage"
+        },
+        "title": "Messages",
+        "type": "array"
+      },
+      "mode": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Mode"
+      }
+    },
+    "required": [
+      "messages"
+    ],
+    "title": "ChatRequest",
+    "type": "object"
+  }
+}

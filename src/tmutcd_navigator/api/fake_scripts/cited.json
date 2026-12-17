@@ -1,0 +1,149 @@
+{
+  "name": "cited",
+  "triggers": ["stop sign", "stop-sign", "all-way", "plaque"],
+  "events": [
+    {"delay_ms": 0, "event": {"type": "run_started"}},
+    {
+      "delay_ms": 300,
+      "event": {
+        "type": "step",
+        "step_id": "step-1",
+        "parent_id": null,
+        "kind": "tool",
+        "title": "Keyword search: STOP sign, ALL-WAY plaque, colors",
+        "status": "running"
+      }
+    },
+    {
+      "delay_ms": 900,
+      "event": {
+        "type": "step",
+        "step_id": "step-1",
+        "parent_id": null,
+        "kind": "tool",
+        "title": "Keyword search: STOP sign, ALL-WAY plaque, colors",
+        "status": "done",
+        "detail": "Section 2B.04, Figure 2B-1"
+      }
+    },
+    {
+      "delay_ms": 400,
+      "event": {
+        "type": "step",
+        "step_id": "step-2",
+        "parent_id": null,
+        "kind": "tool",
+        "title": "Reading Section 2B.04",
+        "status": "running"
+      }
+    },
+    {
+      "delay_ms": 1100,
+      "event": {
+        "type": "step",
+        "step_id": "step-2",
+        "parent_id": null,
+        "kind": "tool",
+        "title": "Reading Section 2B.04",
+        "status": "done",
+        "detail": "Paragraphs 1, 4 (page 87)"
+      }
+    },
+    {
+      "delay_ms": 500,
+      "event": {
+        "type": "step",
+        "step_id": "step-3",
+        "parent_id": null,
+        "kind": "note",
+        "title": "Quoting Paragraph 4, Sentence 2",
+        "status": "running"
+      }
+    },
+    {
+      "delay_ms": 400,
+      "event": {
+        "type": "step",
+        "step_id": "step-3",
+        "parent_id": null,
+        "kind": "note",
+        "title": "Quoting Paragraph 4, Sentence 2",
+        "status": "done"
+      }
+    },
+    {
+      "delay_ms": 400,
+      "event": {
+        "type": "answer_delta",
+        "text": "A STOP (R1-1) sign is the required sign wherever a full stop is always required on an approach to an intersection [[section-2B.04-paragraph-1]]. "
+      }
+    },
+    {
+      "delay_ms": 250,
+      "event": {
+        "type": "answer_delta",
+        "text": "The ALL-WAY (R1-3P) plaque mounted below it is red: the manual says it \"shall have a white legend and border on a red background\" [[section-2B.04-paragraph-4-sentence-2]]. "
+      }
+    },
+    {
+      "delay_ms": 250,
+      "event": {
+        "type": "answer_delta",
+        "text": "Both are drawn in Figure 2B-1, \"STOP and YIELD Signs and Plaques\" [[figure-2B-1]]."
+      }
+    },
+    {
+      "delay_ms": 300,
+      "event": {
+        "type": "citation",
+        "id": "section-2B.04-paragraph-4-sentence-2",
+        "label": "Section 2B.04, Paragraph 4, Sentence 2",
+        "ptype": "Standard",
+        "page_label": "87",
+        "pdf_page": 129,
+        "spans": [
+          {"page": 129, "bbox": [477.7195129394531, 135.58499145507812, 551.4810791015625, 150.80899047851562]},
+          {"page": 129, "bbox": [63.356101989746094, 147.58596801757812, 373.2469787597656, 162.80996704101562]}
+        ],
+        "text": "The ALL-WAY plaque shall have a white legend and border on a red background."
+      }
+    },
+    {
+      "delay_ms": 200,
+      "event": {
+        "type": "citation",
+        "id": "section-2B.04-paragraph-1",
+        "label": "Section 2B.04, Paragraph 1",
+        "ptype": "Standard",
+        "page_label": "87",
+        "pdf_page": 129,
+        "spans": [
+          {"page": 129, "bbox": [54.0, 70.18399047851562, 543.1243896484375, 97.40896606445312]}
+        ],
+        "text": "When it is determined that a full stop is always required on an approach to an intersection, a STOP (R1-1) sign (see Figure 2B-1) shall be used."
+      }
+    },
+    {
+      "delay_ms": 200,
+      "event": {
+        "type": "citation",
+        "id": "figure-2B-1",
+        "label": "Figure 2B-1",
+        "ptype": null,
+        "page_label": "87",
+        "pdf_page": 129,
+        "spans": [
+          {"page": 129, "bbox": [167.29339599609375, 507.12799072265625, 334.85418701171875, 524.31201171875]}
+        ],
+        "text": "STOP and YIELD Signs and Plaques"
+      }
+    },
+    {
+      "delay_ms": 200,
+      "event": {
+        "type": "done",
+        "usage": {"input_tokens": 2412, "output_tokens": 158, "cost_usd": 0.0241}
+      }
+    }
+  ]
+}
