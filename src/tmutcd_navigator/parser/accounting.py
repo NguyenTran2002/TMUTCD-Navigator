@@ -15,8 +15,9 @@ ROLES: dict[str, str] = {
     "number": "a paragraph number",
     "ptype_heading": "a Standard, Guidance, Option or Support heading",
     "section_heading": "the first line of a Section heading",
+    "table": "text of a table sheet unit: cells, a title above the grid, notes under it",
+    "table_caption": "the caption of a table sheet unit",
     "break": "a caption or title, which ends or suspends a paragraph",
-    "table": "text of a table sheet unit",
     "unassigned": "a line no unit took: figure labels, table cells, stray text",
     "skipped": "a line not parsed yet: front matter, appendices, figure notes",
     "furniture": "a running header or footer, or a margin revision label",
@@ -33,7 +34,7 @@ class Piece:
     text: str  # raw text as PyMuPDF gives it, struck characters included
     live: str  # `text` without its struck characters
     bbox: BBox  # the whole line's box
-    unit: str | None = None  # the unit that holds it (paragraph and number pieces)
+    unit: str | None = None  # the unit that holds it (paragraph, number and table pieces)
 
 
 @dataclass

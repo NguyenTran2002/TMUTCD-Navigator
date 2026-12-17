@@ -26,6 +26,9 @@ PDFTOTEXT = "pdftotext cross-check"
 UNIQUE_IDS = "Unique ids, sentences 1..n"
 BBOXES = "Boxes inside their pages"
 
+# Roles of the pieces a unit claims: paragraph text and table sheet text (cells and notes).
+CLAIMING_ROLES = ("paragraph", "table")
+
 # Roles whose text no unit holds yet: figure and table text, figure notes.
 UNEXTRACTED_ROLES = ("unassigned", "break", "skipped")
 
@@ -100,39 +103,25 @@ def check_accounting(acc: PageLines, normalize: Normalize = _same) -> list[Findi
 
 
 def claimed(pages: Iterable[PageLines]) -> dict[str, list[tuple[int, str, str]]]:
-    """For each unit id, its paragraph and table pieces in reading order as (page, text, live
+    """For each unit id, its paragraph or table pieces in reading order as (page, text, live
     text)."""
     out: dict[str, list[tuple[int, str, str]]] = {}
     for acc in pages:
         for piece in acc.pieces:
-            if piece.unit is not None and piece.role in ("paragraph", "table"):
+            if piece.role in CLAIMING_ROLES and piece.unit is not None:
                 out.setdefault(piece.unit, []).append((acc.page, piece.text, piece.live))
     return out
 
 
 def unit_chars(unit: Unit, normalize: Normalize = _same) -> Counter[str]:
-    """Every character a unit holds: its live text and its struck fragments.
-
-    A table unit's text joins cells with " | ", so its characters are counted from the
-    structured fields instead: the header rows, the cells, the footnote markers, the struck
-    fragments and the notes.
-    """
+    """Every character a unit holds: its live text and its struck fragments. A table sheet's
+    live text is its cells, footnote markers and notes (its `text` adds " | " between cells)."""
     if unit.kind == "table_sheet":
         total: Counter[str] = Counter()
-        for row in unit.header_rows or []:
-            for cell in row:
-                total += chars(cell, normalize)
-        for row in unit.rows or []:
-            for cell in row["cells"]:
-                total += chars(cell, normalize)
-            for piece in row.get("footnotes") or []:
-                total += chars(piece, normalize)
-            for piece in row.get("struck") or []:
-                total += chars(piece, normalize)
-        for note in unit.notes or []:
-            total += chars(note, normalize)
-        return total
-    total = chars(unit.text, normalize)
+        for text in unit.table_texts():
+            total += chars(text, normalize)
+    else:
+        total = chars(unit.text, normalize)
     for fragment in unit.struck:
         total += chars(fragment, normalize)
     return total
@@ -161,8 +150,8 @@ def check_lossless(
 def check_substrings(
     units: Sequence[Unit], pages: Iterable[PageLines], normalize: Normalize = _same
 ) -> list[Finding]:
-    """Each paragraph unit's live text is one contiguous run of the live text of its claimed
-    lines. Table units hold their cells, not a run, so they are out of this check."""
+    """Each paragraph's live text is one contiguous run of the live text of its claimed lines.
+    (A table sheet's cells are read across its lines, so only `check_lossless` applies.)"""
     by_unit = claimed(pages)
     findings = []
     for unit in units:
@@ -180,10 +169,10 @@ def check_substrings(
 def check_page_order(
     units: Sequence[Unit], page_texts: dict[int, str], normalize: Normalize = _same
 ) -> list[Finding]:
-    """Informational: each paragraph unit's text (each sentence, where text is struck) appears
-    as one run in its pages' text in PyMuPDF's own reading order. Figure labels printed between
-    two lines of a paragraph break the run without anything being wrong; table units hold their
-    cells, not a run, so they are out of this check."""
+    """Informational: each unit's text (each sentence, where text is struck) appears as one run
+    in its pages' text in PyMuPDF's own reading order. Figure labels printed between two lines
+    of a paragraph break the run without anything being wrong. Table sheets are not checked:
+    their cells are read across lines."""
     findings = []
     for unit in units:
         if unit.kind != "paragraph":
@@ -231,12 +220,17 @@ def check_unique_ids(units: Sequence[Unit]) -> list[Finding]:
 
 
 def check_bboxes(units: Sequence[Unit], sizes: dict[int, tuple[float, float]]) -> list[Finding]:
-    """Every paragraph and sentence box lies on one of its unit's pages, inside the page."""
+    """Every unit, sentence and table row box lies on one of its unit's pages, inside the page."""
     findings = []
     for unit in units:
-        regions: list[tuple[str, Region]] = [("paragraph", r) for r in unit.spans]
+        regions: list[tuple[str, Region]] = [(unit.kind, r) for r in unit.spans]
         for s in unit.sentences or []:
             regions += [(f"sentence {s.n}", r) for r in s.spans]
+        for row in unit.rows or []:
+            regions += [
+                (f"row {row['key']}", Region(r["page"], tuple(r["bbox"])))
+                for r in row.get("spans", [])
+            ]
         for what, region in regions:
             problem = _box_problem(unit, region, sizes)
             if problem:

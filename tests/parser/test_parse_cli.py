@@ -45,6 +45,11 @@ def test_cli_writes_every_output_and_passes(parsed):
     assert "| FAIL |" not in report
     assert "## Failures\n\nNone." in report
 
+    inventory = json.loads((out / "inventory.json").read_text())
+    assert [i["id"] for i in inventory["items"]] == ["figure-2B-1"]
+    assert inventory["summary"]["counts"]["figure_sheets"] == 1
+    assert "## Tables and figures" in report
+
     overlays = sorted(p.name for p in (out / "overlays").iterdir())
     assert overlays == ["page-129.png", "page-130.png"]
     assert (out / "overlays" / "page-129.png").read_bytes()[:4] == b"\x89PNG"

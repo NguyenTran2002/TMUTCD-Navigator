@@ -31,6 +31,7 @@ SCHEMA = [
     "sentences",
     "rows",
     "header_rows",
+    "header_footnotes",
     "notes",
     "labels",
     "caption",
@@ -268,6 +269,8 @@ def test_to_json_follows_the_schema(units):
     assert list(data) == SCHEMA
     assert data["kind"] == "paragraph" and data["number"] == 4
     assert data["rows"] is None and data["labels"] is None and data["caption"] is None
+    assert data["header_rows"] is None and data["header_footnotes"] is None
+    assert data["notes"] is None
     assert list(data["sentences"][0]) == ["n", "text", "struck", "spans", "flags"]
     assert list(data["spans"][0]) == ["page", "bbox"] and len(data["spans"][0]["bbox"]) == 4
     assert list(data["flags"]) == ["texas_change", "revised", "texas_colors", "deleted"]

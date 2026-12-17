@@ -1,101 +1,79 @@
-"""Render every table sheet and figure sheet of the inventory to a PNG.
+"""Render every table sheet and figure sheet of the manual to a PNG, for checking by eye or by an
+independent transcription.
 
-    uv run tools/render_sheets.py                  # the whole manual
-    uv run tools/render_sheets.py --force          # overwrite existing renders
+    uv run tools/render_sheets.py                  # every table and figure sheet
+    uv run tools/render_sheets.py --kind tables    # table sheets only
+    uv run tools/render_sheets.py --force          # render again, over existing files
 
-Table sheets render their table grid plus the caption, clipped, at 200 DPI to
-data/renders/tables/<sheet-id>.png; a sheet whose grid is not found is skipped with a
-warning on stderr. Figure sheets render the whole page at 200 DPI to
-data/renders/figures/<figure-id>.png. Existing files are skipped unless --force.
+Reads data/parsed/inventory.json and tables-status.json (run `make parse` first) and writes
+data/renders/tables/<sheet-id>.png (clip: the sheet's table region, with its title and notes,
+plus its caption) and data/renders/figures/<figure-id>.png (the whole page for now), at 200 DPI.
+Files that exist are skipped unless --force is given.
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import pymupdf
 
-from tmutcd_navigator.parser.inventory import InventoryItem, build_inventory
-from tmutcd_navigator.parser.structure import load_sections
-from tmutcd_navigator.parser.table_recipes import recipe_for
-from tmutcd_navigator.parser.tables import TableError, extract_sheet
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PDF = REPO_ROOT / "data" / "manual" / "tmutcd-revision-1-2026-10-12.pdf"
+DEFAULT_PARSED = REPO_ROOT / "data" / "parsed"
 DEFAULT_OUT = REPO_ROOT / "data" / "renders"
 DPI = 200
-
-
-def _table_grid(doc: pymupdf.Document, item: InventoryItem) -> tuple[float, ...] | None:
-    """The sheet's table grid bbox, or None when the page has no grid near its caption."""
-    try:
-        return extract_sheet(doc, item, recipe_for(item.number or "")).bbox
-    except TableError as e:
-        print(f"warn: {item.id}: {e}; not rendered", file=sys.stderr)
-        return None
-
-
-def _save(
-    doc: pymupdf.Document,
-    item: InventoryItem,
-    folder: Path,
-    clip: pymupdf.Rect | None,
-    force: bool,
-) -> str:
-    """Render the item's page (or clip) to <folder>/<id>.png; "rendered", "skipped" or
-    "empty" (no id to name the file)."""
-    if not item.id:
-        return "empty"
-    dest = folder / f"{item.id}.png"
-    if dest.exists() and not force:
-        return "skipped"
-    page = doc[item.pdf_page - 1]
-    page.get_pixmap(dpi=DPI, clip=clip).save(dest)
-    return "rendered"
+# Points of white kept around a clip, so a border line is not cut in half.
+MARGIN = 4.0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pdf", type=Path, default=DEFAULT_PDF, help="the manual PDF")
+    parser.add_argument("--parsed", type=Path, default=DEFAULT_PARSED, help="make parse output")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output folder")
-    parser.add_argument("--force", action="store_true", help="overwrite existing renders")
+    parser.add_argument("--kind", choices=("all", "tables", "figures"), default="all")
+    parser.add_argument("--force", action="store_true", help="overwrite existing files")
     args = parser.parse_args(argv)
-    if not args.pdf.is_file():
-        print(f"error: no manual at {args.pdf} (make fetch-manual)", file=sys.stderr)
+    inventory_path = args.parsed / "inventory.json"
+    if not args.pdf.is_file() or not inventory_path.is_file():
+        print(f"error: need {args.pdf} and {inventory_path} (make parse)", file=sys.stderr)
         return 2
-
+    items = json.loads(inventory_path.read_text())["items"]
+    status_path = args.parsed / "tables-status.json"
+    status = json.loads(status_path.read_text()) if status_path.is_file() else {}
     doc = pymupdf.open(args.pdf)
-    inventory = build_inventory(doc, load_sections(doc))
-    table_dir = args.out / "tables"
-    figure_dir = args.out / "figures"
-    for folder in (table_dir, figure_dir):
-        folder.mkdir(parents=True, exist_ok=True)
-
-    rendered = skipped = missing = 0
-    for item in inventory:
-        if item.kind == "table":
-            grid = _table_grid(doc, item)
-            if grid is None:
-                missing += 1
-                continue
-            clip = pymupdf.Rect(grid)
-            if item.caption_bbox:
-                clip |= pymupdf.Rect(item.caption_bbox)
-            outcome = _save(doc, item, table_dir, clip, args.force)
-        elif item.kind == "figure":
-            outcome = _save(doc, item, figure_dir, None, args.force)
-        else:
+    written = skipped = 0
+    for item in items:
+        if item["id"] is None or item["kind"] not in ("table", "figure"):
             continue
-        if outcome == "rendered":
-            rendered += 1
-        elif outcome == "skipped":
+        kind = "tables" if item["kind"] == "table" else "figures"
+        if args.kind not in ("all", kind):
+            continue
+        path = args.out / kind / f"{item['id']}.png"
+        if path.exists() and not args.force:
             skipped += 1
-
-    tables = sorted(p.name for p in table_dir.glob("*.png"))
-    figures = sorted(p.name for p in figure_dir.glob("*.png"))
-    print(f"rendered {rendered}, skipped {skipped} existing, {missing} tables without a grid")
-    print(f"now on disk: {len(tables)} table sheets, {len(figures)} figure sheets")
+            continue
+        page = doc[item["pdf_page"] - 1]
+        clip = sheet_clip(item, status.get(item["id"]), page.rect) if kind == "tables" else None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        page.get_pixmap(dpi=DPI, clip=clip).save(path)
+        written += 1
+    print(f"{written} written, {skipped} skipped (already there) in {args.out}")
     return 0
+
+
+def sheet_clip(item: dict, status: dict | None, page: pymupdf.Rect) -> pymupdf.Rect:
+    """A table sheet's region (from the parse, else the inventory's table box) and its caption,
+    with a small margin; the whole page when neither box is known."""
+    box = (status or {}).get("bbox") or item.get("table_bbox")
+    if box is None:
+        return pymupdf.Rect(page)
+    rect = pymupdf.Rect(box)
+    if item.get("caption_bbox"):
+        rect |= pymupdf.Rect(item["caption_bbox"])
+    rect = pymupdf.Rect(rect.x0 - MARGIN, rect.y0 - MARGIN, rect.x1 + MARGIN, rect.y1 + MARGIN)
+    return rect & page
 
 
 if __name__ == "__main__":

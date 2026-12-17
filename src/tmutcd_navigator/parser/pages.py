@@ -161,12 +161,17 @@ def open_manual(path: str | PathLike[str]) -> pymupdf.Document:
     return pymupdf.open(path)
 
 
-def load_page(doc: pymupdf.Document, index: int) -> Page:
-    """Load page `index` (0-based) as styled lines, with headers and footers set aside."""
+def load_page(doc: pymupdf.Document, index: int, *, visible_text: bool = False) -> Page:
+    """Load page `index` (0-based) as styled lines, with headers and footers set aside.
+
+    `visible_text=True` reads the text drawn inside an /ActualText marker instead of the marker
+    (a single space that hides, for example, a few figure captions from the default extraction).
+    """
     pdf_page = doc[index]
     width, height = pdf_page.rect.width, pdf_page.rect.height
     drawings = pdf_page.get_drawings()
-    blocks = pdf_page.get_text("rawdict", flags=_TEXT_FLAGS)["blocks"]
+    flags = _TEXT_FLAGS | pymupdf.TEXT_IGNORE_ACTUALTEXT if visible_text else _TEXT_FLAGS
+    blocks = pdf_page.get_text("rawdict", flags=flags)["blocks"]
     strikes = _strikes(drawings, blocks)
     lines: list[Line] = []
     removed: list[Line] = []

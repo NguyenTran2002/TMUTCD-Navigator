@@ -3,9 +3,9 @@
     uv run tools/parse_manual.py                    # the whole manual
     uv run tools/parse_manual.py --pages 125-135    # a quick run over PDF pages 125-135
 
-Writes to data/parsed/ (or --out): units.jsonl (one unit per line, document order),
-sections.json, inventory.json (every table sheet, figure sheet and figure-notes page),
-tables-status.json (the word check of every table sheet), report.md (every check, pass or
+Writes to data/parsed/ (or --out): units.jsonl (one unit per line, document order: paragraphs
+and table sheets), sections.json, inventory.json (every table and figure sheet, by its caption),
+tables-status.json (every table sheet: pass or fail, and why), report.md (every check, pass or
 fail, and every failure) and overlays/page-<n>.png (the boxes drawn on a sample of pages).
 `make parse` runs the same.
 """
@@ -24,13 +24,8 @@ from pathlib import Path
 import pymupdf
 
 from tmutcd_navigator.parser.accounting import ROLES, PageLines
-from tmutcd_navigator.parser.inventory import (
-    InventoryItem,
-    build_inventory,
-    check_inventory,
-    inventory_markdown,
-    write_inventory,
-)
+from tmutcd_navigator.parser.inventory import Inventory, inventory_report
+from tmutcd_navigator.parser.inventory import markdown as inventory_markdown
 from tmutcd_navigator.parser.pages import load_page, normalize_text, revision_bar_rects
 from tmutcd_navigator.parser.paragraphs import (
     Extraction,
@@ -39,7 +34,8 @@ from tmutcd_navigator.parser.paragraphs import (
     unparsed_lines,
 )
 from tmutcd_navigator.parser.structure import Section, load_sections
-from tmutcd_navigator.parser.tables import run_tables
+from tmutcd_navigator.parser.tables import SheetResult, claim_lines, extract_tables, status_json
+from tmutcd_navigator.parser.tables import markdown as tables_markdown
 from tmutcd_navigator.parser.units import PTYPES, Unit
 from tmutcd_navigator.parser.verify import (
     ACCOUNTING,
@@ -162,8 +158,6 @@ def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
     extraction = extract_paragraphs_report(
         doc, sections, pages=None if pages_spec is None else pages
     )
-    inventory = build_inventory(doc, sections)
-    inventory_problems = check_inventory(inventory)
     walked = {acc.page for acc in extraction.lines}
     accounts = {acc.page: acc for acc in extraction.lines}
     for index in pages:
@@ -171,46 +165,64 @@ def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
             accounts[index + 1] = unparsed_lines(load_page(doc, index))
     accounts = dict(sorted(accounts.items()))
     page_texts = {index + 1: doc[index].get_text() for index in pages}
-    table_items = (
-        inventory
-        if pages_spec is None
-        else [i for i in inventory if i.pdf_page in {p + 1 for p in pages}]
-    )
-    table_units, table_statuses = run_tables(doc, table_items, accounts)
-    units = sorted(extraction.units + table_units, key=lambda u: u.pdf_pages[0])
     if pages_spec is None:
         covered = sections
     else:
         covered = [s for s in sections if s.start_page in pages]
 
+    inventory = inventory_report(doc, sections, pages=None if pages_spec is None else pages)
+    tables_started = time.monotonic()
+    tables = extract_tables(doc, inventory.items, sections)
+    for result in tables:
+        if result.unit is not None:
+            problems = claim_lines(accounts[result.item.pdf_page], result)
+            if problems:
+                result.status, result.unit = "fail", None
+                result.reasons += problems
+    tables_seconds = time.monotonic() - tables_started
+    units = merge_units(extraction.units, [r.unit for r in tables if r.unit is not None])
     checks = Checks(
-        doc,
-        pdf,
-        pages,
-        accounts,
-        page_texts,
-        units,
-        extraction,
-        covered,
-        inventory,
-        inventory_problems,
-        table_statuses,
+        doc, pdf, pages, accounts, page_texts, units, extraction, covered, inventory, tables
     )
     out.mkdir(parents=True, exist_ok=True)
     _write_units(out / "units.jsonl", units)
-    write_inventory(out / "inventory.json", inventory, inventory_problems)
     (out / "tables-status.json").write_text(
-        json.dumps(table_statuses, indent=1, ensure_ascii=False) + "\n"
+        json.dumps(status_json(tables), indent=1, ensure_ascii=False) + "\n"
     )
     (out / "sections.json").write_text(
         json.dumps([dataclasses.asdict(s) for s in sections], indent=1, ensure_ascii=False) + "\n"
     )
+    write_inventory(out / "inventory.json", inventory)
     overlay_pages = _overlay_sample(doc, sections, pages, seed)
     draw_overlays(pdf, out / "overlays", overlay_pages, units, accounts)
     seconds = time.monotonic() - started
     text = checks.markdown(seconds, pages_spec, seed, overlay_pages)
-    (out / "report.md").write_text(text)
+    report = text + "\n" + inventory_markdown(inventory) + "\n" + tables_markdown(tables)
+    report += f"\nTable pass time: {tables_seconds:.0f} s.\n"
+    (out / "report.md").write_text(report)
     return Report(out, checks.passed, checks.rows(), seconds)
+
+
+def merge_units(paragraphs: list[Unit], sheets: list[Unit]) -> list[Unit]:
+    """Paragraphs and table sheets in document order: each sheet goes before the first
+    paragraph that starts after its top (by page, then height); paragraphs keep their order."""
+
+    def start(unit: Unit) -> tuple[int, float]:
+        first = unit.spans[0] if unit.spans else None
+        return (first.page, first.bbox[1]) if first else (unit.pdf_pages[0], 0.0)
+
+    pending = sorted(sheets, key=start)
+    out: list[Unit] = []
+    for para in paragraphs:
+        while pending and start(pending[0]) < start(para):
+            out.append(pending.pop(0))
+        out.append(para)
+    return out + pending
+
+
+def write_inventory(path: Path, inventory: Inventory) -> None:
+    """inventory.json: a summary block (counts by kind and Part, problems), then every item."""
+    path.write_text(json.dumps(inventory.to_json(), indent=1, ensure_ascii=False) + "\n")
 
 
 def _write_units(path: Path, units: list[Unit]) -> None:
@@ -235,17 +247,15 @@ class Checks:
         units: list[Unit],
         extraction: Extraction,
         sections: list[Section],
-        inventory: list[InventoryItem],
-        inventory_problems: list[str],
-        table_statuses: dict[str, dict],
+        inventory: Inventory | None = None,
+        tables: list[SheetResult] | None = None,
     ):
         norm = normalize_text
+        self.inventory = inventory
+        self.tables = tables
         self.accounts = accounts
         self.units = units
         self.extraction = extraction
-        self.inventory = inventory
-        self.inventory_problems = inventory_problems
-        self.table_statuses = table_statuses
         self.labels = {p: acc.label for p, acc in accounts.items()}
         self.findings: dict[str, list[Finding]] = {}
         for acc in accounts.values():
@@ -333,21 +343,26 @@ class Checks:
         rows.append(
             ("Text not in a unit yet (listed)", "INFO", f"{waiting} chars, {with_text} pages")
         )
-        rows.append(
-            (
-                "Tables and figures (listed)",
-                "INFO",
-                f"{len(self.inventory)} items, {len(self.inventory_problems)} problems",
+        if self.tables is not None:
+            c = Counter(r.status for r in self.tables)
+            rows.append(
+                (
+                    "Table sheets: word check (listed)",
+                    "INFO",
+                    f"{c['pass']} pass, {c['fail']} fail, {c['deleted']} deleted, of "
+                    f"{len(self.tables)} sheets",
+                )
             )
-        )
-        clean = sum(1 for v in self.table_statuses.values() if v["status"] == "pass")
-        rows.append(
-            (
-                "Table sheets word-checked (listed)",
-                "INFO",
-                f"{clean} of {len(self.table_statuses)} clean",
+        if self.inventory is not None:
+            c = self.inventory.counts()
+            rows.append(
+                (
+                    "Tables and figures (listed)",
+                    "INFO",
+                    f"{c['table_sheets']} table sheets, {c['figure_sheets']} figure sheets, "
+                    f"{c['untitled_tables']} untitled; {len(self.inventory.problems)} problems",
+                )
             )
-        )
         return rows
 
     def ref(self, page: int | None) -> str:
@@ -417,8 +432,6 @@ class Checks:
 
         out += ["## Lists", ""]
         out += self._empty_sections() + self._gaps() + self._unextracted()
-        out += self._inventory_section()
-        out += self._table_sheets()
         out += self._pdftotext_explained() + self._page_order()
         if self.extraction.joins:
             out += ["### Paragraphs continued beside a figure", ""]
@@ -471,8 +484,8 @@ class Checks:
             "### Text not in a unit yet",
             "",
             f"Body pages: {sum(total.values())} characters on {len(rows)} pages "
-            f"({', '.join(f'{r} {total[r]}' for r in UNEXTRACTED_ROLES)}): figure text, "
-            "captions, titles and figure notes, which later units will claim. Pages "
+            f"({', '.join(f'{r} {total[r]}' for r in UNEXTRACTED_ROLES)}): figure and table "
+            "text, captions, titles and figure notes, which later units will claim. Pages "
             f"outside the body (front matter, appendices): {outside} characters, not parsed. "
             "Figure text that PyMuPDF does not see at all (a figure's /ActualText stands in for "
             "it) is not counted here: see the pdftotext lists below.",
@@ -485,28 +498,6 @@ class Checks:
         out += ["", "Every body page with text not in a unit (unassigned / break / skipped):", ""]
         out += [
             f"- {self.ref(p)}: {' / '.join(str(v[r]) for r in UNEXTRACTED_ROLES)}" for p, v in rows
-        ]
-        return out + [""]
-
-    def _inventory_section(self) -> list[str]:
-        out = ["### Tables and figures (inventory)", ""]
-        out += inventory_markdown(self.inventory, self.inventory_problems).splitlines()
-        return out + [""]
-
-    def _table_sheets(self) -> list[str]:
-        failed = {
-            sheet_id: st for sheet_id, st in self.table_statuses.items() if st["status"] == "fail"
-        }
-        out = [f"### Table sheets ({len(self.table_statuses)} inventoried)", ""]
-        if not failed:
-            return out + ["Every sheet passed the word check.", ""]
-        out.append(
-            f"{len(failed)} failed the word check and have no unit; "
-            "tables-status.json holds the full list."
-        )
-        out += [""]
-        out += [
-            f"- {sheet_id}: {'; '.join(st['reasons'])}" for sheet_id, st in sorted(failed.items())
         ]
         return out + [""]
 
@@ -553,7 +544,8 @@ def _count(units: list[Unit], flag: str) -> int:
 
 
 def _box_count(unit: Unit) -> int:
-    return len(unit.spans) + sum(len(s.spans) for s in unit.sentences or [])
+    rows = sum(len(row.get("spans", [])) for row in unit.rows or [])
+    return len(unit.spans) + sum(len(s.spans) for s in unit.sentences or []) + rows
 
 
 def _runs(numbers: list[int]) -> str:

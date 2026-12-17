@@ -74,7 +74,10 @@ class Sentence:
 class Unit:
     """One citable unit; fields that do not apply to its kind are None.
 
-    `text` leaves out struck-through (deleted) text; `struck` keeps it, in order.
+    `text` leaves out struck-through (deleted) text; `struck` keeps it, in order. A table sheet
+    keeps its cells in `header_rows` and `rows` (each row a dict: key, id, cells, spans, flags,
+    footnotes, struck, deleted), its footnote markers taken out of header cells in
+    `header_footnotes`, and the notes printed under it in `notes`.
     """
 
     id: str
@@ -88,16 +91,26 @@ class Unit:
     text: str
     sentences: list[Sentence] | None
     rows: list[dict] | None
-    header_rows: list[list[str]] | None = None
-    notes: list[str] | None = None
-    labels: list[str] | None = None
-    caption: str | None = None
-    pdf_pages: list[int] = field(default_factory=list)
-    page_labels: list[str] = field(default_factory=list)
-    spans: list[Region] = field(default_factory=list)
-    flags: Flags = field(default_factory=Flags)
-    refs: list[str] = field(default_factory=list)
+    labels: list[str] | None
+    caption: str | None
+    pdf_pages: list[int]
+    page_labels: list[str]
+    spans: list[Region]
+    flags: Flags
+    refs: list[str]
     struck: list[str] = field(default_factory=list)
+    header_rows: list[list[str]] | None = None
+    header_footnotes: list[str] | None = None
+    notes: list[str] | None = None
+
+    def table_texts(self) -> list[str]:
+        """Every live text of a table sheet, struck text aside: header cells, footnote markers
+        taken out of header cells, row cells and their footnote markers, and notes."""
+        texts = [cell for row in self.header_rows or [] for cell in row]
+        texts += list(self.header_footnotes or [])
+        for row in self.rows or []:
+            texts += list(row["cells"]) + list(row.get("footnotes", []))
+        return texts + list(self.notes or [])
 
     def to_json(self) -> dict:
         """The unit as a dict, in the schema's field order."""
@@ -115,6 +128,7 @@ class Unit:
             "sentences": None if self.sentences is None else [s.to_json() for s in self.sentences],
             "rows": self.rows,
             "header_rows": self.header_rows,
+            "header_footnotes": self.header_footnotes,
             "notes": self.notes,
             "labels": self.labels,
             "caption": self.caption,
