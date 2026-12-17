@@ -5,8 +5,9 @@
 
 Writes to data/parsed/ (or --out): units.jsonl (one unit per line, document order),
 sections.json, inventory.json (every table sheet, figure sheet and figure-notes page),
-report.md (every check, pass or fail, and every failure) and overlays/page-<n>.png (the boxes
-drawn on a sample of pages). `make parse` runs the same.
+tables-status.json (the word check of every table sheet), report.md (every check, pass or
+fail, and every failure) and overlays/page-<n>.png (the boxes drawn on a sample of pages).
+`make parse` runs the same.
 """
 
 import argparse
@@ -38,6 +39,7 @@ from tmutcd_navigator.parser.paragraphs import (
     unparsed_lines,
 )
 from tmutcd_navigator.parser.structure import Section, load_sections
+from tmutcd_navigator.parser.tables import run_tables
 from tmutcd_navigator.parser.units import PTYPES, Unit
 from tmutcd_navigator.parser.verify import (
     ACCOUNTING,
@@ -169,7 +171,13 @@ def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
             accounts[index + 1] = unparsed_lines(load_page(doc, index))
     accounts = dict(sorted(accounts.items()))
     page_texts = {index + 1: doc[index].get_text() for index in pages}
-    units = extraction.units
+    table_items = (
+        inventory
+        if pages_spec is None
+        else [i for i in inventory if i.pdf_page in {p + 1 for p in pages}]
+    )
+    table_units, table_statuses = run_tables(doc, table_items, accounts)
+    units = sorted(extraction.units + table_units, key=lambda u: u.pdf_pages[0])
     if pages_spec is None:
         covered = sections
     else:
@@ -186,10 +194,14 @@ def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
         covered,
         inventory,
         inventory_problems,
+        table_statuses,
     )
     out.mkdir(parents=True, exist_ok=True)
     _write_units(out / "units.jsonl", units)
     write_inventory(out / "inventory.json", inventory, inventory_problems)
+    (out / "tables-status.json").write_text(
+        json.dumps(table_statuses, indent=1, ensure_ascii=False) + "\n"
+    )
     (out / "sections.json").write_text(
         json.dumps([dataclasses.asdict(s) for s in sections], indent=1, ensure_ascii=False) + "\n"
     )
@@ -225,6 +237,7 @@ class Checks:
         sections: list[Section],
         inventory: list[InventoryItem],
         inventory_problems: list[str],
+        table_statuses: dict[str, dict],
     ):
         norm = normalize_text
         self.accounts = accounts
@@ -232,6 +245,7 @@ class Checks:
         self.extraction = extraction
         self.inventory = inventory
         self.inventory_problems = inventory_problems
+        self.table_statuses = table_statuses
         self.labels = {p: acc.label for p, acc in accounts.items()}
         self.findings: dict[str, list[Finding]] = {}
         for acc in accounts.values():
@@ -326,6 +340,14 @@ class Checks:
                 f"{len(self.inventory)} items, {len(self.inventory_problems)} problems",
             )
         )
+        clean = sum(1 for v in self.table_statuses.values() if v["status"] == "pass")
+        rows.append(
+            (
+                "Table sheets word-checked (listed)",
+                "INFO",
+                f"{clean} of {len(self.table_statuses)} clean",
+            )
+        )
         return rows
 
     def ref(self, page: int | None) -> str:
@@ -396,6 +418,7 @@ class Checks:
         out += ["## Lists", ""]
         out += self._empty_sections() + self._gaps() + self._unextracted()
         out += self._inventory_section()
+        out += self._table_sheets()
         out += self._pdftotext_explained() + self._page_order()
         if self.extraction.joins:
             out += ["### Paragraphs continued beside a figure", ""]
@@ -448,8 +471,8 @@ class Checks:
             "### Text not in a unit yet",
             "",
             f"Body pages: {sum(total.values())} characters on {len(rows)} pages "
-            f"({', '.join(f'{r} {total[r]}' for r in UNEXTRACTED_ROLES)}): figure and table "
-            "text, captions, titles and figure notes, which later units will claim. Pages "
+            f"({', '.join(f'{r} {total[r]}' for r in UNEXTRACTED_ROLES)}): figure text, "
+            "captions, titles and figure notes, which later units will claim. Pages "
             f"outside the body (front matter, appendices): {outside} characters, not parsed. "
             "Figure text that PyMuPDF does not see at all (a figure's /ActualText stands in for "
             "it) is not counted here: see the pdftotext lists below.",
@@ -468,6 +491,23 @@ class Checks:
     def _inventory_section(self) -> list[str]:
         out = ["### Tables and figures (inventory)", ""]
         out += inventory_markdown(self.inventory, self.inventory_problems).splitlines()
+        return out + [""]
+
+    def _table_sheets(self) -> list[str]:
+        failed = {
+            sheet_id: st for sheet_id, st in self.table_statuses.items() if st["status"] == "fail"
+        }
+        out = [f"### Table sheets ({len(self.table_statuses)} inventoried)", ""]
+        if not failed:
+            return out + ["Every sheet passed the word check.", ""]
+        out.append(
+            f"{len(failed)} failed the word check and have no unit; "
+            "tables-status.json holds the full list."
+        )
+        out += [""]
+        out += [
+            f"- {sheet_id}: {'; '.join(st['reasons'])}" for sheet_id, st in sorted(failed.items())
+        ]
         return out + [""]
 
     def _pdftotext_explained(self) -> list[str]:

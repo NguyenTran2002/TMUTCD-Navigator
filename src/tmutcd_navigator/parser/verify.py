@@ -100,17 +100,38 @@ def check_accounting(acc: PageLines, normalize: Normalize = _same) -> list[Findi
 
 
 def claimed(pages: Iterable[PageLines]) -> dict[str, list[tuple[int, str, str]]]:
-    """For each unit id, its paragraph pieces in reading order as (page, text, live text)."""
+    """For each unit id, its paragraph and table pieces in reading order as (page, text, live
+    text)."""
     out: dict[str, list[tuple[int, str, str]]] = {}
     for acc in pages:
         for piece in acc.pieces:
-            if piece.role == "paragraph" and piece.unit is not None:
+            if piece.unit is not None and piece.role in ("paragraph", "table"):
                 out.setdefault(piece.unit, []).append((acc.page, piece.text, piece.live))
     return out
 
 
 def unit_chars(unit: Unit, normalize: Normalize = _same) -> Counter[str]:
-    """Every character a unit holds: its live text and its struck fragments."""
+    """Every character a unit holds: its live text and its struck fragments.
+
+    A table unit's text joins cells with " | ", so its characters are counted from the
+    structured fields instead: the header rows, the cells, the footnote markers, the struck
+    fragments and the notes.
+    """
+    if unit.kind == "table_sheet":
+        total: Counter[str] = Counter()
+        for row in unit.header_rows or []:
+            for cell in row:
+                total += chars(cell, normalize)
+        for row in unit.rows or []:
+            for cell in row["cells"]:
+                total += chars(cell, normalize)
+            for piece in row.get("footnotes") or []:
+                total += chars(piece, normalize)
+            for piece in row.get("struck") or []:
+                total += chars(piece, normalize)
+        for note in unit.notes or []:
+            total += chars(note, normalize)
+        return total
     total = chars(unit.text, normalize)
     for fragment in unit.struck:
         total += chars(fragment, normalize)
@@ -140,10 +161,13 @@ def check_lossless(
 def check_substrings(
     units: Sequence[Unit], pages: Iterable[PageLines], normalize: Normalize = _same
 ) -> list[Finding]:
-    """Each unit's live text is one contiguous run of the live text of its claimed lines."""
+    """Each paragraph unit's live text is one contiguous run of the live text of its claimed
+    lines. Table units hold their cells, not a run, so they are out of this check."""
     by_unit = claimed(pages)
     findings = []
     for unit in units:
+        if unit.kind != "paragraph":
+            continue
         source = "".join(squeeze(live, normalize) for _, _, live in by_unit.get(unit.id, []))
         text = squeeze(unit.text, normalize)
         if text not in source:
@@ -156,11 +180,14 @@ def check_substrings(
 def check_page_order(
     units: Sequence[Unit], page_texts: dict[int, str], normalize: Normalize = _same
 ) -> list[Finding]:
-    """Informational: each unit's text (each sentence, where text is struck) appears as one run
-    in its pages' text in PyMuPDF's own reading order. Figure labels printed between two lines
-    of a paragraph break the run without anything being wrong."""
+    """Informational: each paragraph unit's text (each sentence, where text is struck) appears
+    as one run in its pages' text in PyMuPDF's own reading order. Figure labels printed between
+    two lines of a paragraph break the run without anything being wrong; table units hold their
+    cells, not a run, so they are out of this check."""
     findings = []
     for unit in units:
+        if unit.kind != "paragraph":
+            continue
         source = "".join(squeeze(page_texts.get(p, ""), normalize) for p in unit.pdf_pages)
         if unit.struck and unit.sentences:
             texts = [s.text for s in unit.sentences if not s.struck]

@@ -16,6 +16,7 @@ ROLES: dict[str, str] = {
     "ptype_heading": "a Standard, Guidance, Option or Support heading",
     "section_heading": "the first line of a Section heading",
     "break": "a caption or title, which ends or suspends a paragraph",
+    "table": "text of a table sheet unit",
     "unassigned": "a line no unit took: figure labels, table cells, stray text",
     "skipped": "a line not parsed yet: front matter, appendices, figure notes",
     "furniture": "a running header or footer, or a margin revision label",

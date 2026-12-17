@@ -90,6 +90,28 @@ def test_wrapped_caption_lines_merge_and_the_sheet_marker_moves():
     assert item.title == "Relative Locations of Regulatory, Warning, and Guide Signs"
 
 
+def test_a_lone_sheet_marker_line_is_merged_even_when_not_bold():
+    # A long title that wraps leaves "(Sheet n of m)" on its own line, printed in the
+    # roman caption font, not the bold one (Table 2G-1).
+    page = _page(
+        (
+            "Table 2G-1. Managed and Preferential Lanes Sign and Plaque Minimum Sizes",
+            90,
+            520,
+            40.0,
+            "Arial",
+            12.0,
+            True,
+        ),
+        ("(Sheet 1 of 2)", 250, 320, 55.0, "Arial", 12.0, False),
+    )
+    lines = _caption_lines(page, 0)
+    assert len(lines) == 2
+    item = _caption_item(page, lines, None)
+    assert (item.number, item.sheet, item.sheets) == ("2G-1", 1, 2)
+    assert item.id == "table-2G-1-sheet-1"
+
+
 def test_table_header_cells_and_legends_are_not_merged():
     page = _page(
         (

@@ -88,13 +88,15 @@ class Unit:
     text: str
     sentences: list[Sentence] | None
     rows: list[dict] | None
-    labels: list[str] | None
-    caption: str | None
-    pdf_pages: list[int]
-    page_labels: list[str]
-    spans: list[Region]
-    flags: Flags
-    refs: list[str]
+    header_rows: list[list[str]] | None = None
+    notes: list[str] | None = None
+    labels: list[str] | None = None
+    caption: str | None = None
+    pdf_pages: list[int] = field(default_factory=list)
+    page_labels: list[str] = field(default_factory=list)
+    spans: list[Region] = field(default_factory=list)
+    flags: Flags = field(default_factory=Flags)
+    refs: list[str] = field(default_factory=list)
     struck: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict:
@@ -112,6 +114,8 @@ class Unit:
             "struck": list(self.struck),
             "sentences": None if self.sentences is None else [s.to_json() for s in self.sentences],
             "rows": self.rows,
+            "header_rows": self.header_rows,
+            "notes": self.notes,
             "labels": self.labels,
             "caption": self.caption,
             "pdf_pages": list(self.pdf_pages),

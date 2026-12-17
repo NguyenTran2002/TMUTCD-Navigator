@@ -30,6 +30,8 @@ SCHEMA = [
     "struck",
     "sentences",
     "rows",
+    "header_rows",
+    "notes",
     "labels",
     "caption",
     "pdf_pages",

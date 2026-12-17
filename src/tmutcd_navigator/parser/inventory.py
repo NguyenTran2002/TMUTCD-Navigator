@@ -311,6 +311,12 @@ def _caption_lines(page: Page, n: int) -> list[Line]:
             text = normalize_text(line.text).strip()
             if _CAPTION.match(text) or _LEGEND.match(text):
                 continue
+            if _SHEET.fullmatch(text):
+                # A lone "(Sheet n of m)" line: the marker of a caption whose title
+                # wrapped onto its own line, printed in the roman caption font.
+                if best is None or pitch < best_pitch:
+                    best, best_pitch = line, pitch
+                continue
             main = _main_span(line)
             min_size = max(CONT_SIZE, main0.size - 1.0)
             if (
@@ -505,15 +511,21 @@ def _table_clusters(pdf_page: pymupdf.Page) -> list[tuple[float, float, float, f
         # one by one. Figure frames and graphs mostly leave their rows and columns ragged.
         row_cover = [
             _union_length(
-                [(segments[i][0], segments[i][2]) for i in idxs
-                 if round(segments[i][1], 1) == y and segments[i][1] == segments[i][3]]
+                [
+                    (segments[i][0], segments[i][2])
+                    for i in idxs
+                    if round(segments[i][1], 1) == y and segments[i][1] == segments[i][3]
+                ]
             )
             for y in ys
         ]
         col_cover = [
             _union_length(
-                [(segments[i][1], segments[i][3]) for i in idxs
-                 if round(segments[i][0], 1) == x and segments[i][0] == segments[i][2]]
+                [
+                    (segments[i][1], segments[i][3])
+                    for i in idxs
+                    if round(segments[i][0], 1) == x and segments[i][0] == segments[i][2]
+                ]
             )
             for x in sorted(cols)
         ]
