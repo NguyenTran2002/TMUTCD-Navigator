@@ -4,8 +4,9 @@
     uv run tools/parse_manual.py --pages 125-135    # a quick run over PDF pages 125-135
 
 Writes to data/parsed/ (or --out): units.jsonl (one unit per line, document order),
-sections.json, report.md (every check, pass or fail, and every failure) and overlays/page-<n>.png
-(the boxes drawn on a sample of pages). `make parse` runs the same.
+sections.json, inventory.json (every table sheet, figure sheet and figure-notes page),
+report.md (every check, pass or fail, and every failure) and overlays/page-<n>.png (the boxes
+drawn on a sample of pages). `make parse` runs the same.
 """
 
 import argparse
@@ -22,6 +23,13 @@ from pathlib import Path
 import pymupdf
 
 from tmutcd_navigator.parser.accounting import ROLES, PageLines
+from tmutcd_navigator.parser.inventory import (
+    InventoryItem,
+    build_inventory,
+    check_inventory,
+    inventory_markdown,
+    write_inventory,
+)
 from tmutcd_navigator.parser.pages import load_page, normalize_text, revision_bar_rects
 from tmutcd_navigator.parser.paragraphs import (
     Extraction,
@@ -152,6 +160,8 @@ def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
     extraction = extract_paragraphs_report(
         doc, sections, pages=None if pages_spec is None else pages
     )
+    inventory = build_inventory(doc, sections)
+    inventory_problems = check_inventory(inventory)
     walked = {acc.page for acc in extraction.lines}
     accounts = {acc.page: acc for acc in extraction.lines}
     for index in pages:
@@ -165,9 +175,21 @@ def run(pdf: Path, out: Path, pages_spec: str | None, seed: int) -> Report:
     else:
         covered = [s for s in sections if s.start_page in pages]
 
-    checks = Checks(doc, pdf, pages, accounts, page_texts, units, extraction, covered)
+    checks = Checks(
+        doc,
+        pdf,
+        pages,
+        accounts,
+        page_texts,
+        units,
+        extraction,
+        covered,
+        inventory,
+        inventory_problems,
+    )
     out.mkdir(parents=True, exist_ok=True)
     _write_units(out / "units.jsonl", units)
+    write_inventory(out / "inventory.json", inventory, inventory_problems)
     (out / "sections.json").write_text(
         json.dumps([dataclasses.asdict(s) for s in sections], indent=1, ensure_ascii=False) + "\n"
     )
@@ -201,11 +223,15 @@ class Checks:
         units: list[Unit],
         extraction: Extraction,
         sections: list[Section],
+        inventory: list[InventoryItem],
+        inventory_problems: list[str],
     ):
         norm = normalize_text
         self.accounts = accounts
         self.units = units
         self.extraction = extraction
+        self.inventory = inventory
+        self.inventory_problems = inventory_problems
         self.labels = {p: acc.label for p, acc in accounts.items()}
         self.findings: dict[str, list[Finding]] = {}
         for acc in accounts.values():
@@ -293,6 +319,13 @@ class Checks:
         rows.append(
             ("Text not in a unit yet (listed)", "INFO", f"{waiting} chars, {with_text} pages")
         )
+        rows.append(
+            (
+                "Tables and figures (listed)",
+                "INFO",
+                f"{len(self.inventory)} items, {len(self.inventory_problems)} problems",
+            )
+        )
         return rows
 
     def ref(self, page: int | None) -> str:
@@ -362,6 +395,7 @@ class Checks:
 
         out += ["## Lists", ""]
         out += self._empty_sections() + self._gaps() + self._unextracted()
+        out += self._inventory_section()
         out += self._pdftotext_explained() + self._page_order()
         if self.extraction.joins:
             out += ["### Paragraphs continued beside a figure", ""]
@@ -429,6 +463,11 @@ class Checks:
         out += [
             f"- {self.ref(p)}: {' / '.join(str(v[r]) for r in UNEXTRACTED_ROLES)}" for p, v in rows
         ]
+        return out + [""]
+
+    def _inventory_section(self) -> list[str]:
+        out = ["### Tables and figures (inventory)", ""]
+        out += inventory_markdown(self.inventory, self.inventory_problems).splitlines()
         return out + [""]
 
     def _pdftotext_explained(self) -> list[str]:
