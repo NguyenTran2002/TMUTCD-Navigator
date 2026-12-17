@@ -8,14 +8,28 @@ body {
   margin: 0;
 }
 
-.page {
-  max-width: 40rem;
+.app {
+  max-width: 76rem;
   margin: 0 auto;
-  padding: 4rem 1.5rem;
+  padding: 1rem 1.5rem 2rem;
+}
+
+.app-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.app-header h1 {
+  margin: 0;
+  font-size: 1.5rem;
 }
 
 .lede {
-  font-size: 1.125rem;
+  margin: 0.25rem 0 0;
+  max-width: 36rem;
 }
 
 .status {
@@ -32,4 +46,30 @@ body {
 
 .status-offline {
   color: #cf222e;
+}
+
+.panes {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 1rem;
+  margin-top: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 50rem) {
+  .panes {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pane {
+  border: 1px solid rgba(127, 127, 127, 0.35);
+  border-radius: 0.5rem;
+  padding: 1rem;
+  min-height: 18rem;
+}
+
+.pane h2 {
+  margin-top: 0;
+  font-size: 1.125rem;
 }
