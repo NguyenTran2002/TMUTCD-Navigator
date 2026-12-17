@@ -220,6 +220,8 @@ def build_report(
     bbox_findings: list[str],
     spans_checked: int,
     dup_ids: list[str],
+    heading_count: int,
+    missing_headings: list[tuple[int, str]],
     empty_sections: list[tuple[str, str, bool]],
     gap_rows: list[tuple[str, list[int]]],
     poppler_diffs: list[verify.PopplerDiff],
@@ -267,6 +269,11 @@ def build_report(
             f"{len(bbox_findings)} of {spans_checked} spans",
         ),
         ("Citation ids unique", not dup_ids, f"{len(dup_ids)} duplicated"),
+        (
+            "Every printed Section heading is a Section",
+            not missing_headings,
+            f"{len(missing_headings)} of {heading_count} headings without a section",
+        ),
         (
             "Every section has units or is listed below",
             True,
@@ -339,6 +346,10 @@ def build_report(
         failures.append(f"{uc.unit_id}: " + "; ".join(parts))
     failures.extend(bbox_findings)
     failures.extend(f"duplicated id: {i}" for i in dup_ids)
+    failures.extend(
+        f"printed Section heading without a section: {sid} (page {pg + 1})"
+        for pg, sid in sorted(missing_headings)
+    )
     if failures:
         out.extend(f"- {f}" for f in sorted(failures))
     else:
@@ -501,6 +512,14 @@ def main(argv: list[str] | None = None) -> int:
 
         # --- coverage (check 3, whole document) ------------------------------
         dup_ids = verify.duplicate_ids([u.id for u in units])
+        # Every printed Section heading on a body page is a Section: the scan
+        # covers the same body range load_sections minted from.
+        bookmark_starts = [s.start_page for s in sections if s.source == "bookmark"]
+        heading_hits = structure.printed_headings(
+            doc, min(bookmark_starts), max(bookmark_starts), page_cache=cache
+        )
+        section_ids = {s.id for s in sections}
+        missing_headings = [(pg, sid) for pg, _y, sid in heading_hits if sid not in section_ids]
         by_section: dict[str, list] = {}
         for u in units:
             by_section.setdefault(u.section, []).append(u)
@@ -562,6 +581,8 @@ def main(argv: list[str] | None = None) -> int:
             bbox_findings=bbox_findings,
             spans_checked=spans_checked,
             dup_ids=dup_ids,
+            heading_count=len(heading_hits),
+            missing_headings=missing_headings,
             empty_sections=empty_sections,
             gap_rows=gap_rows,
             poppler_diffs=poppler_diffs,

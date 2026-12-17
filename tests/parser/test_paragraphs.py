@@ -129,6 +129,19 @@ def test_texas_letter_suffix_sections_are_units(extraction):
 
 
 @pytest.mark.needs_manual
+def test_unbookmarked_sections_own_their_paragraphs(extraction):
+    _sections, units, _ = extraction
+    by_section: dict[str, list[int]] = {}
+    for u in units:
+        by_section.setdefault(u.section, []).append(u.number)
+    # 2G.21 has nine paragraphs (01-07 on PDF page 545, 08-09 on page 546);
+    # without its own Section, 08-09 were extracted as 2G.20's.
+    assert by_section["2G.21"] == list(range(1, 10))
+    assert by_section["2G.20"] == [1, 2, 3, 4]
+    assert not any(u.section == "2G.20" and "turn-outs" in u.text for u in units)
+
+
+@pytest.mark.needs_manual
 def test_no_duplicate_paragraph_numbers(extraction):
     _sections, units, _ = extraction
     seen = [(u.section, u.number) for u in units]

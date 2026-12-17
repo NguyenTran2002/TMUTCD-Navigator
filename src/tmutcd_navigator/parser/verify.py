@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tmutcd_navigator.parser.pages import normalize_text
+from tmutcd_navigator.parser.text import normalize_text
 
 
 def normalized_non_space(s: str) -> str:

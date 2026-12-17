@@ -59,7 +59,9 @@ def test_sections_json(run_cli):
         "start_page",
         "end_page",
         "deleted",
+        "source",
     }
+    assert all(s["source"] in ("bookmark", "heading") for s in sections)
 
 
 @pytest.mark.needs_manual

@@ -23,7 +23,11 @@ from tmutcd_navigator.parser.pages import (
     normalize_text,
 )
 from tmutcd_navigator.parser.sentences import split_sentences_with_offsets
-from tmutcd_navigator.parser.structure import Section, locate_heading
+from tmutcd_navigator.parser.structure import (
+    Section,
+    locate_heading,
+    section_heading_id,
+)
 from tmutcd_navigator.parser.units import Unit
 
 # Measured on the pinned manual (index 128 = PDF page 129, 131 = 132, and the
@@ -34,9 +38,7 @@ from tmutcd_navigator.parser.units import Unit
 #   body font size: 10.7-11.1 pt across the sampled pages;
 #   ptype headings: "Standard:" (bold) / "Guidance:" (italic) / "Option:" /
 #   "Support:" at x0 ~ 63.0 in 11 pt;
-#   Section headings: "Section N X.NN ..." at x0 = 54.00 in 11.0-12.1 pt bold
-#   (the Texas letter-suffix sections, e.g. "Section 1A.04A", use 11.0 pt
-#   Verdana-Bold; no body line ever starts at x0 < 58);
+#   Section headings: see structure.section_heading_id (the shared rule);
 #   figure/table captions: 12.0 pt bold (some centred, some left-aligned),
 #   while the Texas-inserted captions are 11.0 pt Verdana-Bold. A wrapped
 #   in-body line can start with "Figure N-" (e.g. "Figure 8C-3)."), so the
@@ -46,12 +48,9 @@ NUMBER_FONT_MAX = 9.0
 BODY_COLUMN_X0 = (60.0, 561.0)
 BODY_SIZE = (10.5, 11.5)
 PTYPE_X0 = (60.0, 65.0)
-HEADING_X0_MAX = 58.0
-HEADING_MIN_SIZE = 10.5
 BREAK_MIN_SIZE = 11.8
 
 _PTYPE_RE = re.compile(r"^(Standard|Guidance|Option|Support):$")
-_SECTION_RE = re.compile(r"^Section (\d[A-Z]\.\d{2}[A-Za-z]?)\b")
 _CAPTION_RE = re.compile(r"^(Table|Figure) \d[A-Z]-\d+")
 _BREAK_RE = re.compile(r"^(Notes for Figure|(PART|CHAPTER)\s)")
 _NUMBER_RE = re.compile(r"^(\d{2})\s*$")
@@ -152,15 +151,6 @@ def _is_ptype_heading(line: Line) -> str | None:
     if not line.spans or not _is_body_size(line.spans[0]):
         return None
     m = _PTYPE_RE.match(" ".join(line.text.split()))
-    return m.group(1) if m else None
-
-
-def _section_heading_id(line: Line) -> str | None:
-    if line.bbox[0] >= HEADING_X0_MAX or not line.spans:
-        return None
-    if line.spans[0].size < HEADING_MIN_SIZE:
-        return None
-    m = _SECTION_RE.match(line.text)
     return m.group(1) if m else None
 
 
@@ -614,7 +604,7 @@ def _walk_section(
                 unassigned[index] = unassigned.get(index, 0) + 1
                 assign(index, li, "ptype_heading")
                 continue
-            hid = _section_heading_id(line)
+            hid = section_heading_id(line)
             if hid is not None:
                 flush()
                 if hid != sec.id:

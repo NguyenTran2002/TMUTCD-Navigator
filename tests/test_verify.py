@@ -1,8 +1,18 @@
 """The lossless-parse checks on synthetic inputs: no PDF involved."""
 
+import subprocess
+import sys
 from collections import Counter
 
 from tmutcd_navigator.parser import verify
+
+
+def test_verify_import_does_not_load_pymupdf():
+    # The checks are PDF-free, so importing verify must not pull PyMuPDF in.
+    # Run in a subprocess so this session's own imports do not count.
+    code = "import sys; import tmutcd_navigator.parser.verify; assert 'pymupdf' not in sys.modules"
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
 
 
 def lines(*specs: tuple[str, str]) -> list[verify.UnitLine]:

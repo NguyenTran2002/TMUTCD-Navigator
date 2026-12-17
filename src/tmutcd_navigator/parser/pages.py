@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import pymupdf
 
+from tmutcd_navigator.parser.text import NORMALIZATIONS, normalize_text  # noqa: F401
+
 
 @dataclass
 class Span:
@@ -65,37 +67,12 @@ HEADER_FOOTER_PATTERNS = (
     re.compile(r"^\d+/\d+$"),
 )
 
-# Every normalization normalize_text applies, in order: (name, pattern, replacement).
-# The broken-ffi rule must run first so "Traﬃ  c" becomes "Traffic", not "ffi  c".
-NORMALIZATIONS: list[tuple[str, str, str]] = [
-    ("broken ffi ligature with trailing spaces", "ﬃ\\s+([a-z])", "ffi\\1"),
-    ("ff ligature", "ﬀ", "ff"),
-    ("fi ligature", "ﬁ", "fi"),
-    ("fl ligature", "ﬂ", "fl"),
-    ("ffi ligature", "ﬃ", "ffi"),
-    ("ffli ligature", "ﬄ", "ffli"),
-    ("soft hyphen", "\u00ad", ""),
-    ("non-breaking space", "\u00a0", " "),
-    ("backspace control character", "\u0008", ""),
-]
-
-
-def normalize_text(s: str) -> str:
-    """Apply every rule in NORMALIZATIONS, in order."""
-    for _name, pattern, replacement in NORMALIZATIONS:
-        s = re.sub(pattern, replacement, s)
-    return s
-
 
 def open_manual(path) -> pymupdf.Document:
     """Open the pinned manual PDF."""
     return pymupdf.open(path)
 
 
-# A revision bar is the thin dark vertical line in the outer margin (body column
-# spans x 54..561 on this manual) next to a "Rev. 1" label; the bar spans the
-# y-range of the revised text, from one line (~8 pt) to the whole page (~700 pt).
-# The label is what distinguishes these from other margin rules and photo
 # content, so a mark only counts when a label sits beside it.
 _MARGIN_RIGHT = 555.0
 _MARGIN_LEFT = 65.0

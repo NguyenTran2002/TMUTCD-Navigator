@@ -1,6 +1,8 @@
-"""Section structure from the bookmarks: page ranges, heading lookup, counts."""
+"""Section structure from the bookmarks and printed headings: page ranges,
+heading lookup, counts."""
 
 import re
+from collections import Counter
 
 import pytest
 
@@ -10,8 +12,13 @@ SECTION_RE = re.compile(r"^Section \d[A-Z]\.\d{2}(?:[A-Z](?![a-z]))?(?![0-9])")
 
 
 @pytest.fixture(scope="module")
-def sections(manual_pdf):
-    return structure.load_sections(manual_pdf)
+def page_cache():
+    return {}
+
+
+@pytest.fixture(scope="module")
+def sections(manual_pdf, page_cache):
+    return structure.load_sections(manual_pdf, page_cache=page_cache)
 
 
 @pytest.fixture(scope="module")
@@ -53,8 +60,45 @@ def test_section_ids_unique(sections):
 @pytest.mark.needs_manual
 def test_section_count_matches_bookmark_titles(manual_pdf, sections):
     toc = manual_pdf.get_toc()
-    expected = sum(1 for _level, title, _page in toc if SECTION_RE.match(title))
-    assert len(sections) == expected
+    bookmarked = sum(1 for _level, title, _page in toc if SECTION_RE.match(title))
+    by_source = Counter(s.source for s in sections)
+    assert by_source["bookmark"] == bookmarked
+    # Seven sections have no bookmark; they are minted from the printed
+    # heading (2G.01-2G.06 and 2G.21).
+    assert by_source["heading"] == 7
+    assert len(sections) == bookmarked + 7
+
+
+@pytest.mark.needs_manual
+def test_unbookmarked_sections_minted_from_the_printed_heading(sections):
+    by_id = {s.id: s for s in sections}
+    for sid in ("2G.01", "2G.02", "2G.03", "2G.04", "2G.05", "2G.06", "2G.21"):
+        assert by_id[sid].source == "heading"
+    assert by_id["2G.01"].title == "Scope"
+    assert by_id["2G.21"].title.startswith("Regulatory Signs and Plaques for Part-Time Travel")
+    # 2G.06's heading line holds only the id; the title continues on the
+    # next line at the same y.
+    assert by_id["2G.06"].title.startswith("Preferential Lane Advance Signs")
+    assert by_id["2G.01"].start_page == 499
+    assert by_id["2G.21"].start_page == 544
+    # Chapter and part come from the bookmarked sections of the same chapter.
+    assert by_id["2G.01"].chapter == "2G"
+    assert by_id["2G.01"].chapter_title == by_id["2G.07"].chapter_title
+    assert by_id["2G.21"].part == 2
+    assert by_id["2G.21"].part_title == "Signs"
+
+
+@pytest.mark.needs_manual
+def test_every_printed_body_heading_is_a_section(manual_pdf, sections, page_cache):
+    # Whole-manual: on body pages (from the first to the last bookmarked
+    # section's heading page, which leaves the table of contents and the
+    # appendices out) every printed Section heading is a Section.
+    ids = {s.id for s in sections}
+    starts = [s.start_page for s in sections if s.source == "bookmark"]
+    hits = structure.printed_headings(manual_pdf, min(starts), max(starts), page_cache=page_cache)
+    assert hits
+    for _index, _y, sid in hits:
+        assert sid in ids, sid
 
 
 @pytest.mark.needs_manual
@@ -124,3 +168,14 @@ def test_deleted_section_flags(sections):
     assert "Vehicle Speed Limit Plaques" in by_id["2B.22"].title
     assert "Night Speed Limit Plaque" in by_id["2B.23"].title
     assert by_id["2B.24"].title.startswith("Minimum Speed Limit Plaque")
+
+
+@pytest.mark.needs_manual
+def test_wrapped_struck_titles_are_deleted(sections):
+    # The struck title is set as a continuation run at the same y after the
+    # id-only heading line (PyMuPDF's next line); the check must look there.
+    by_id = {s.id: s for s in sections}
+    for sid in ("2I.04", "2I.06", "2I.07", "2J.10", "2J.11"):
+        assert by_id[sid].deleted is True, sid
+    # The same layout with a live title is not deleted.
+    assert by_id["2I.08"].deleted is False
