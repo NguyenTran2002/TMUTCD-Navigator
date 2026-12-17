@@ -110,3 +110,17 @@ def test_bookmarks_without_space_after_the_id(sections):
     assert by_id["2H.11"].title.startswith("Reference Location Signs")
     assert by_id["2H.12"].title.startswith("Enhanced Reference Location Signs")
     assert "2H.11R" not in by_id
+
+
+@pytest.mark.needs_manual
+def test_deleted_section_flags(sections):
+    # The deleted headings (2B.22, 2B.23) are struck; 2B.24 is only underlined
+    # and stays live. The bookmark title is kept as-is either way.
+    by_id = {s.id: s for s in sections}
+    assert by_id["2B.22"].deleted is True
+    assert by_id["2B.23"].deleted is True
+    assert by_id["2B.24"].deleted is False
+    assert by_id["2B.04"].deleted is False
+    assert "Vehicle Speed Limit Plaques" in by_id["2B.22"].title
+    assert "Night Speed Limit Plaque" in by_id["2B.23"].title
+    assert by_id["2B.24"].title.startswith("Minimum Speed Limit Plaque")

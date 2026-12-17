@@ -66,3 +66,37 @@ def test_revision_bars_outside_body(manual_pdf):
     for rect in pages._revision_bar_rects(manual_pdf[866]):
         for line in page.lines:
             assert not (rect.x0 <= line.bbox[2] and line.bbox[0] <= rect.x1)
+
+
+@pytest.mark.needs_manual
+def test_struck_span_split_on_page_58(manual_pdf):
+    # The Beacon definition item (a): the struck term splits its span, the
+    # em dash and the blue DELETED marker stay live, and Line.text keeps all.
+    page = pages.load_page(manual_pdf, 57)
+    line = next(
+        ln for ln in page.lines if "Hybrid Beacon" in ln.text and ln.text.lstrip().startswith("(a)")
+    )
+    assert line.text == "(a) Emergency-Vehicle Hybrid Beacon—DELETED"
+    assert line.live_text == "(a) —DELETED"
+    assert "".join(sp.text for sp in line.spans if sp.struck) == "Emergency-Vehicle Hybrid Beacon"
+    dash = next(sp for sp in line.spans if "—" in sp.text)
+    assert not dash.struck
+    marker = next(sp for sp in line.spans if "DELETED" in sp.text)
+    assert not marker.struck
+
+
+@pytest.mark.needs_manual
+def test_strike_detected_but_underline_not_on_page_141(manual_pdf):
+    # PDF page 141: the deleted 2B.22/2B.23 titles are struck (and also
+    # underlined), while 2B.24's underlined title is live - the underline is
+    # not a strike.
+    page = pages.load_page(manual_pdf, 140)
+    headings = {
+        sid: next(ln for ln in page.lines if ln.text.startswith(f"Section {sid}"))
+        for sid in ("2B.22", "2B.23", "2B.24")
+    }
+    for sid in ("2B.22", "2B.23"):
+        line = headings[sid]
+        assert any(sp.struck for sp in line.spans)
+        assert " ".join(line.live_text.split()) == f"Section {sid} DELETED"
+    assert not any(sp.struck for sp in headings["2B.24"].spans)

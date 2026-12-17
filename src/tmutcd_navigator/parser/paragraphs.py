@@ -18,8 +18,9 @@ from tmutcd_navigator.parser.pages import (
     NORMALIZATIONS,
     Line,
     Page,
-    _is_header_footer,
+    _is_blue,
     load_page,
+    normalize_text,
 )
 from tmutcd_navigator.parser.sentences import split_sentences_with_offsets
 from tmutcd_navigator.parser.structure import Section, locate_heading
@@ -62,17 +63,20 @@ _REF_PATTERNS = (
 )
 
 
-def _is_blue(color: int) -> bool:
-    """True for the Texas-change blues and their antialiased blends.
+@dataclass(frozen=True)
+class LineRole:
+    """What a kept line's text became in the extraction.
 
-    Values seen in the manual: #005cab (most of them), #0000ff, #1e5e9e,
-    #1057a8, #0056a9, and blends around them (#005caa, #0d5dab, #1159a7,
-    #3853a4, ...). The blue channel dominates the red and green channels.
+    ``role`` is one of ``paragraph`` (a body line of a unit, with its id),
+    ``number`` (the line carrying a paragraph's number, with that id),
+    ``ptype_heading``, ``section_heading``, ``break`` (a caption or title
+    line), ``unassigned`` (no paragraph took the line) or ``skipped`` (the
+    page is outside every parse range). ``unit_id`` is set only for the two
+    unit roles.
     """
-    r = (color >> 16) & 0xFF
-    g = (color >> 8) & 0xFF
-    b = color & 0xFF
-    return b >= 0x80 and b > r + 0x40 and b > g + 0x20
+
+    role: str
+    unit_id: str | None = None
 
 
 def _normalize_with_map(s: str) -> tuple[str, list[int]]:
@@ -133,10 +137,19 @@ def _is_number_line(line: Line) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _is_body_size(span) -> bool:
+    """A body font size: the Times body range, or the half-point-smaller
+    Verdana that Texas-specific paragraphs (and their ptype headings) are set
+    in (10.0-10.1 pt, e.g. 1A.04A)."""
+    return BODY_SIZE[0] <= span.size <= BODY_SIZE[1] or (
+        "Verdana" in span.font and 9.5 <= span.size < BODY_SIZE[0]
+    )
+
+
 def _is_ptype_heading(line: Line) -> str | None:
     if not (PTYPE_X0[0] <= line.bbox[0] <= PTYPE_X0[1]):
         return None
-    if not line.spans or not (BODY_SIZE[0] <= line.spans[0].size <= BODY_SIZE[1]):
+    if not line.spans or not _is_body_size(line.spans[0]):
         return None
     m = _PTYPE_RE.match(" ".join(line.text.split()))
     return m.group(1) if m else None
@@ -154,17 +167,18 @@ def _section_heading_id(line: Line) -> str | None:
 def _is_break(line: Line) -> bool:
     """A caption or title line: it ends any open paragraph without joining it.
 
-    Real captions are >= 11.9 pt bold or Verdana-Bold (the Texas-inserted
-    ones are 11.0 pt Verdana-Bold); the only sub-11.8 Times line that starts
-    like a caption in the whole manual is a wrapped body line, so anything
-    smaller in a Times font stays in the paragraph flow.
+    Real captions are >= 11.9 pt or bold Verdana (the Texas-inserted ones are
+    10-11 pt Verdana-Bold); a sub-11.8 non-bold line that starts like a
+    caption is a wrapped body line (two 10 pt Verdana ones, on pages 231 and
+    266), so only bold Verdana counts below that size.
     """
     if not line.spans:
         return False
     t = " ".join(line.text.split())
     if not (_BREAK_RE.match(t) or _CAPTION_RE.match(t)):
         return False
-    return line.spans[0].size >= BREAK_MIN_SIZE or "Verdana" in line.spans[0].font
+    sp = line.spans[0]
+    return sp.size >= BREAK_MIN_SIZE or (sp.bold and "Verdana" in sp.font)
 
 
 def _is_body_line(line: Line) -> bool:
@@ -175,7 +189,7 @@ def _is_body_line(line: Line) -> bool:
         return False
     if not (BODY_COLUMN_X0[0] <= line.bbox[0] <= BODY_COLUMN_X0[1]):
         return False
-    if not (BODY_SIZE[0] <= line.spans[0].size <= BODY_SIZE[1]):
+    if not _is_body_size(line.spans[0]):
         return False
     return not all(sp.color == 0xFFFFFF for sp in line.spans)
 
@@ -207,46 +221,57 @@ class _Piece:
     y0: float
     x1: float
     y1: float
-    no_space_next: bool  # the raw line ends in a hyphen or soft hyphen
-    chars: list | None  # raw chars of the whole line: (char, x0, x1, color)
+    no_space_next: bool  # the line's live text ends in a hyphen or soft hyphen
+    chars: list | None  # live chars of the whole line: (char, x0, x1, color)
     span_blue: bool
+    struck_frags: list  # the line's struck runs after the prefix: (anchor, text)
 
 
-def _kept_line_chars(doc: pymupdf.Document, index: int, page: Page) -> list | None:
-    """The raw characters of the page's kept lines, in load_page order.
+def _kept_line_chars(page: Page) -> list | None:
+    """The live characters of the page's kept lines, in load_page order.
 
-    Returns None when the raw extraction does not line up with the page
-    model (a parity failure); the caller then falls back to unclipped line
-    boxes and span-level colours.
+    Each list aligns with the line's live text (struck characters removed).
+    Returns None when a line's spans lack char boxes; the caller then falls
+    back to unclipped line boxes and span-level colours.
     """
-    pdf_page = doc[index]
-    height = pdf_page.rect.height
-    raw: list[tuple[str, list]] = []
-    for block in pdf_page.get_text("rawdict")["blocks"]:
-        for ln in block.get("lines", []):
-            chars = []
-            for sp in ln.get("spans", []):
-                color = int(sp.get("color") or 0)
-                for c in sp.get("chars", []):
-                    bbox = c["bbox"]
-                    chars.append((c["c"], float(bbox[0]), float(bbox[2]), color))
-            text = "".join(ch[0] for ch in chars)
-            if not text.strip():
+    out: list = []
+    for line in page.lines:
+        if any(sp.chars is None for sp in line.spans):
+            return None
+        chars = []
+        for sp in line.spans:
+            if sp.struck:
                 continue
-            bbox = ln["bbox"]
-            probe = Line(
-                spans=[],
-                bbox=(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])),
-                text=text,
-            )
-            if _is_header_footer(probe, height):
-                continue
-            raw.append((text, chars))
-    if len(raw) != len(page.lines) or any(
-        text != line.text for (text, _chars), line in zip(raw, page.lines, strict=False)
-    ):
-        return None
-    return [chars for _text, chars in raw]
+            for ch, cb in sp.chars:
+                chars.append((ch, cb[0], cb[2], sp.color))
+        out.append(chars)
+    return out
+
+
+def _tail_struck_frags(line: Line, base: int) -> list:
+    """The line's struck runs after the live prefix of length ``base``, in order.
+
+    Each run is ``(anchor, text)``: ``anchor`` is the number of live
+    characters before the run (a tail offset), ``text`` is the run normalized
+    and collapsed. A run of struck spaces carries no text and is dropped.
+    """
+    frags: list = []
+    live = 0
+    run = ""
+    anchor = 0
+    for sp in line.spans:
+        if sp.struck:
+            if not run:
+                anchor = max(0, live - base)
+            run += sp.text
+        else:
+            if run and any(not ch.isspace() for ch in run):
+                frags.append((anchor, " ".join(normalize_text(run).split())))
+            run = ""
+            live += len(sp.text)
+    if run and any(not ch.isspace() for ch in run):
+        frags.append((anchor, " ".join(normalize_text(run).split())))
+    return frags
 
 
 def stop_pages(doc: pymupdf.Document) -> list[int]:
@@ -325,7 +350,9 @@ def _clip_x1(p: _Piece, local: int) -> float:
 
 
 def _make_piece(index: int, line: Line, base: int, chars) -> _Piece | None:
-    raw = line.text
+    # The tail is the line's LIVE text: struck spans are out of the unit's
+    # text (they are collected as struck fragments) but stay in Line.text.
+    raw = line.live_text
     tail = raw[base:]
     if _non_space_at(tail) < 0:
         return None
@@ -342,7 +369,8 @@ def _make_piece(index: int, line: Line, base: int, chars) -> _Piece | None:
         y1=line.bbox[3],
         no_space_next=rstripped.endswith(("-", "\u00ad")),
         chars=chars,
-        span_blue=any(_is_blue(sp.color) for sp in line.spans),
+        span_blue=any(_is_blue(sp.color) for sp in line.spans if not sp.struck),
+        struck_frags=_tail_struck_frags(line, base),
     )
 
 
@@ -432,12 +460,25 @@ def _build_unit(
                     break
         else:
             texas = any(pieces[k].span_blue for k in touched)
+        # The struck fragments that fall inside this sentence's live range:
+        # a fragment anchored at the sentence's own first live char belongs to
+        # it; one sitting in the gap after its last char belongs to the next
+        # sentence's deleted text and stays in the unit's list only.
+        frags: list[str] = []
+        for k in touched:
+            p = pieces[k]
+            lo_t = j_lo - p.j_start
+            hi_t = j_hi - p.j_start + 1
+            for anchor, frag in p.struck_frags:
+                if lo_t <= anchor < hi_t:
+                    frags.append(frag)
         sentences.append(
             {
                 "n": n,
                 "text": s,
                 "spans": spans,
                 "flags": {"texas_change": texas, "revised": revised},
+                "struck": frags,
             }
         )
 
@@ -457,6 +498,10 @@ def _build_unit(
         if not pdf_pages or pdf_pages[-1] != p.page_index + 1:
             pdf_pages.append(p.page_index + 1)
 
+    # A paragraph is deleted when its printed text is entirely struck: the
+    # only live remainder is the blue "DELETED" marker (which stays in the
+    # text verbatim).
+    deleted = text == "DELETED"
     return Unit(
         id=paragraph_id(sec.id, number),
         kind="paragraph",
@@ -467,6 +512,7 @@ def _build_unit(
         number=number,
         ptype=ptype,
         text=text,
+        struck=[frag for p in pieces for _anchor, frag in p.struck_frags],
         sentences=sentences,
         rows=None,
         labels=None,
@@ -477,46 +523,61 @@ def _build_unit(
         flags={
             "texas_change": any(s["flags"]["texas_change"] for s in sentences),
             "revised": any(s["flags"]["revised"] for s in sentences),
+            "deleted": deleted,
         },
         refs=_refs(text),
     )
 
 
 def _walk_section(
-    doc: pymupdf.Document,
     sec: Section,
     end: int,
     page_at,
     units: list[Unit],
     unassigned: dict[int, int],
+    roles: dict[int, list] | None = None,
 ) -> None:
     """Walk one section's lines in order and append its paragraph units.
 
     ``end`` is the last 0-based page the section owns (its clamped parse
     end); a heading line for a different section ends the walk early, since
-    the next section takes over the page.
+    the next section takes over the page. With ``roles``, each kept line
+    also gets its :class:`LineRole` in ``roles[page][line]`` (first writer
+    wins; the caller pre-allocates one slot per kept line).
     """
     char_cache: dict[int, list | None] = {}
 
     def line_chars_for(page: Page) -> list | None:
         if page.index not in char_cache:
-            char_cache[page.index] = _kept_line_chars(doc, page.index, page)
+            char_cache[page.index] = _kept_line_chars(page)
         return char_cache[page.index]
+
+    def assign(index: int, li: int, role: str, unit_id: str | None = None) -> None:
+        if roles is not None and roles[index][li] is None:
+            roles[index][li] = LineRole(role, unit_id)
 
     open_number: int | None = None
     open_ptype: str | None = None
     open_pieces: list[_Piece] = []
+    open_refs: list[tuple[int, int, str]] = []  # the open paragraph's (page, line, role)
     cur_ptype: str | None = None
 
     def flush() -> None:
-        nonlocal open_number, open_pieces
+        nonlocal open_number, open_pieces, open_refs
         if open_number is None:
             return
         unit = _build_unit(sec, open_number, open_ptype, open_pieces, page_at)
         if unit is not None:
             units.append(unit)
+            for index, li, role in open_refs:
+                assign(index, li, role, unit.id)
+        else:
+            # The paragraph built no text; its lines joined no unit.
+            for index, li, _role in open_refs:
+                assign(index, li, "unassigned")
         open_number = None
         open_pieces = []
+        open_refs = []
 
     heading_y = locate_heading(page_at(sec.start_page), sec.id)
     for index in range(sec.start_page, end + 1):
@@ -531,19 +592,27 @@ def _walk_section(
                 open_number = num
                 open_ptype = cur_ptype
                 open_pieces = []
-                raw = line.text
-                base = 2
-                while base < len(raw) and raw[base].isspace():
-                    base += 1
+                open_refs = []
+                # The number sits at the front of the line's live text (it is
+                # printed, never struck); base skips it in the live text.
+                live = line.live_text
+                number = line.text[:2]
+                base = 0
+                if live.startswith(number):
+                    base = len(number)
+                    while base < len(live) and live[base].isspace():
+                        base += 1
                 piece = _make_piece(index, line, base, lchars[li] if lchars else None)
                 if piece is not None:
                     open_pieces.append(piece)
+                    open_refs.append((index, li, "number"))
                 continue
             ptype = _is_ptype_heading(line)
             if ptype is not None:
                 flush()
                 cur_ptype = ptype
                 unassigned[index] = unassigned.get(index, 0) + 1
+                assign(index, li, "ptype_heading")
                 continue
             hid = _section_heading_id(line)
             if hid is not None:
@@ -551,18 +620,71 @@ def _walk_section(
                 if hid != sec.id:
                     break  # the next section takes over this page
                 unassigned[index] = unassigned.get(index, 0) + 1
+                assign(index, li, "section_heading")
                 continue
             if _is_break(line):
                 flush()
                 unassigned[index] = unassigned.get(index, 0) + 1
+                assign(index, li, "break")
                 continue
             if _is_body_line(line) and open_number is not None:
                 piece = _make_piece(index, line, 0, lchars[li] if lchars else None)
                 if piece is not None:
                     open_pieces.append(piece)
+                    open_refs.append((index, li, "paragraph"))
                 continue
             unassigned[index] = unassigned.get(index, 0) + 1
+            assign(index, li, "unassigned")
     flush()
+
+
+def extract_paragraphs_with_roles(
+    doc: pymupdf.Document,
+    sections: list[Section],
+    page_cache: dict[int, Page] | None = None,
+) -> tuple[list[Unit], dict[int, int], dict[int, list[LineRole]]]:
+    """Every numbered paragraph as a Unit, plus the role of every kept line.
+
+    Returns ``(units, unassigned, roles)``: the units in section order;
+    ``unassigned`` the per-page count (0-based page index) of lines inside a
+    section's parse range that join no paragraph (see
+    :func:`extract_paragraphs`); and ``roles`` one :class:`LineRole` per
+    kept line (in the page's line order) for every page inside a section's
+    parse range. A line that still has no role after the walks (the lines
+    before a section's own heading on a page the previous section did not
+    walk) is unassigned. Pages outside every parse range have no entry:
+    their lines are skipped. ``page_cache``, when given, is filled with and
+    read from so the structure walk and the extraction share loaded pages.
+    """
+    stops = stop_pages(doc)
+    pages: dict[int, Page] = dict(page_cache) if page_cache else {}
+
+    def page_at(index: int) -> Page:
+        if index not in pages:
+            pages[index] = load_page(doc, index)
+        return pages[index]
+
+    roles: dict[int, list] = {}
+    for sec in sections:
+        end = section_parse_end(sec, stops)
+        for index in range(sec.start_page, end + 1):
+            roles.setdefault(index, [None] * len(page_at(index).lines))
+
+    units: list[Unit] = []
+    unassigned: dict[int, int] = {}
+
+    for sec in sections:
+        end = section_parse_end(sec, stops)
+        if end < sec.start_page:
+            continue
+        _walk_section(sec, end, page_at, units, unassigned, roles)
+    for role_list in roles.values():
+        for li, role in enumerate(role_list):
+            if role is None:
+                role_list[li] = LineRole("unassigned")
+    if page_cache is not None:
+        page_cache.update(pages)
+    return units, unassigned, roles
 
 
 def extract_paragraphs(
@@ -579,20 +701,5 @@ def extract_paragraphs(
     numbered notes (Chapter 6P) are not paragraphs: notes use "1." markers,
     not the number column, so they never open one.
     """
-    stops = stop_pages(doc)
-    pages: dict[int, Page] = {}
-
-    def page_at(index: int) -> Page:
-        if index not in pages:
-            pages[index] = load_page(doc, index)
-        return pages[index]
-
-    units: list[Unit] = []
-    unassigned: dict[int, int] = {}
-
-    for sec in sections:
-        end = section_parse_end(sec, stops)
-        if end < sec.start_page:
-            continue
-        _walk_section(doc, sec, end, page_at, units, unassigned)
+    units, unassigned, _roles = extract_paragraphs_with_roles(doc, sections)
     return units, unassigned

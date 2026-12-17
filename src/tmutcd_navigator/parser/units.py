@@ -13,6 +13,7 @@ _UNIT_FIELDS = (
     "number",
     "ptype",
     "text",
+    "struck",
     "sentences",
     "rows",
     "labels",
@@ -39,14 +40,15 @@ class Unit:
     number: int | None  # paragraph number, sheet number or note number
     ptype: str | None  # Standard | Guidance | Option | Support
     text: str
-    sentences: list[dict]  # {n, text, spans, flags}
+    struck: list[str]  # the struck (deleted) fragments, in order; empty when none
+    sentences: list[dict]  # {n, text, spans, flags, struck}
     rows: list[dict] | None
     labels: list[str] | None
     caption: str | None
     pdf_pages: list[int]  # 1-based
     page_labels: list[str]
     spans: list[dict]  # {page, bbox: [x0, y0, x1, y1]} in PDF points
-    flags: dict  # {texas_change, revised}
+    flags: dict  # {texas_change, revised, deleted}
     refs: list[str]
 
     def to_json(self) -> dict:

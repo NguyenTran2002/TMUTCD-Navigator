@@ -1,6 +1,6 @@
 # Every Python command runs through uv. `make help` lists the targets.
 .DEFAULT_GOAL := help
-.PHONY: help venv lint fmt test check fetch-manual api web-install web-dev web-test web-build up up-d down logs
+.PHONY: help venv lint fmt test check fetch-manual parse api web-install web-dev web-test web-build up up-d down logs
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
@@ -23,6 +23,9 @@ check: lint test web-test web-build  ## Everything CI runs
 
 fetch-manual:  ## The pinned TMUTCD PDF to data/manual/, SHA-256 checked [FROM=path.pdf copies a local copy]
 	uv run tools/fetch_manual.py $(if $(FROM),--from "$(FROM)")
+
+parse:  ## Parse the manual into data/parsed/ and prove the parse is lossless (report.md)
+	uv run tools/parse_manual.py
 
 API_PORT ?= 8000
 

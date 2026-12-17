@@ -17,6 +17,7 @@ FIELDS = (
     "number",
     "ptype",
     "text",
+    "struck",
     "sentences",
     "rows",
     "labels",
@@ -142,10 +143,12 @@ def test_to_json_shape(extraction):
     assert list(data) == list(FIELDS)
     assert data["kind"] == "paragraph"
     assert data["rows"] is None and data["labels"] is None and data["caption"] is None
-    assert set(data["flags"]) == {"texas_change", "revised"}
+    assert isinstance(data["struck"], list)
+    assert set(data["flags"]) == {"texas_change", "revised", "deleted"}
     for s in data["sentences"]:
-        assert set(s) == {"n", "text", "spans", "flags"}
+        assert set(s) == {"n", "text", "spans", "flags", "struck"}
         assert set(s["flags"]) == {"texas_change", "revised"}
+        assert isinstance(s["struck"], list)
         for span in s["spans"]:
             assert set(span) == {"page", "bbox"}
             assert len(span["bbox"]) == 4
@@ -166,3 +169,38 @@ def test_typical_applications_section_has_its_own_paragraphs(extraction):
     _sections, units, _unassigned = extraction
     ids = [u.id for u in units if u.section == "6P.01"]
     assert ids == [f"section-6P.01-paragraph-{n}" for n in range(1, 8)]
+
+
+@pytest.mark.needs_manual
+def test_struck_beacon_definition_on_page_58(extraction):
+    # PDF page 58: the Beacon definition's item (a) is struck, so the live
+    # sentence reads "(a) —DELETED" (the em dash and blue marker are live)
+    # and the struck fragment stays out of the sentence text.
+    _sections, units, _ = extraction
+    unit = next(u for u in units if u.id == "section-1C.02-paragraph-3")
+    s = next(s for s in unit.sentences if "(a) —DELETED" in s["text"])
+    # The whole Beacon definition is one sentence (the (a)…(g) items do not
+    # end on line starts), so its live text runs from "(a) —DELETED" through
+    # item (g) with the struck item name left out.
+    assert s["text"].startswith(
+        "Types of beacons include: (a) —DELETED (b) Intersection Control Beacon—a beacon "
+        "used only at an intersection to control two or more directions of travel. "
+    )
+    assert s["text"].endswith("supplement an appropriate warning or regulatory sign or marker.")
+    assert "Emergency-Vehicle Hybrid Beacon" not in s["text"]
+    assert s["struck"] == ["Emergency-Vehicle Hybrid Beacon"]
+    assert "Emergency-Vehicle Hybrid Beacon" not in unit.text
+    # The same definition is struck again in item 73 (PDF page 61).
+    s73 = next(s for s in unit.sentences if s["text"] == "73. —DELETED")
+    assert s73["struck"] == ["Emergency-Vehicle Hybrid Beacon"]
+
+
+@pytest.mark.needs_manual
+def test_no_unit_text_contains_a_struck_fragment(extraction):
+    _sections, units, _ = extraction
+    for unit in units:
+        for frag in unit.struck:
+            assert frag not in unit.text, (unit.id, frag)
+        for s in unit.sentences:
+            for frag in s["struck"]:
+                assert frag not in s["text"], (unit.id, s["n"], frag)

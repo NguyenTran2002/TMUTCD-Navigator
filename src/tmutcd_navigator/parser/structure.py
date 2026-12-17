@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import pymupdf
 
-from tmutcd_navigator.parser.pages import Page, load_page, normalize_text
+from tmutcd_navigator.parser.pages import Page, _is_blue, load_page, normalize_text
 
 
 @dataclass
@@ -20,6 +20,7 @@ class Section:
     part_title: str
     start_page: int  # 0-based index of the page carrying the "Section <id>" heading
     end_page: int  # 0-based, inclusive; the next section's start page
+    deleted: bool = False  # the printed heading title is struck through
 
 
 # A bookmark title names a section when it starts with "Section <id>". The id may
@@ -50,6 +51,39 @@ def locate_heading(page: Page, section_id: str) -> float | None:
         if text.startswith(prefix) and len(text) > len(prefix) and text[len(prefix)] in " \t":
             return line.bbox[1]
     return None
+
+
+def heading_is_deleted(page: Page, section_id: str) -> bool:
+    """True when the printed title of a section heading is struck through.
+
+    A deleted section (2B.22, 2B.23) has its whole title crossed out, with a
+    blue "DELETED" marker beside it; the title in the bookmarks is kept as-is.
+    The blue marker is not part of the title, so it is excluded from the
+    check. Only the first heading line is looked at: an unwrapped live heading
+    (the underlined 2B.24) keeps its title on that line, and a wrapped deleted
+    heading (2B.69) has its whole first-line title struck as well.
+    """
+    prefix = f"Section {section_id}"
+    for line in page.lines:
+        text = normalize_text(line.text)
+        if not (text.startswith(prefix) and len(text) > len(prefix) and text[len(prefix)] in " \t"):
+            continue
+        i = len(prefix)
+        while i < len(line.text) and line.text[i] in " \t":
+            i += 1
+        pos = 0
+        struck = live = 0
+        for sp in line.spans:
+            marker = (not sp.struck) and _is_blue(sp.color) and sp.text.strip() == "DELETED"
+            for ch in sp.text:
+                if pos >= i and not ch.isspace() and not marker:
+                    if sp.struck:
+                        struck += 1
+                    else:
+                        live += 1
+                pos += 1
+        return struck > 0 and live == 0
+    return False
 
 
 def _start_page(page, section_id, bookmark, prev_start, next_bookmark, last_page):
@@ -88,12 +122,16 @@ def _start_page(page, section_id, bookmark, prev_start, next_bookmark, last_page
     return fallback, None
 
 
-def load_sections(doc: pymupdf.Document) -> list[Section]:
+def load_sections(
+    doc: pymupdf.Document, page_cache: dict[int, Page] | None = None
+) -> list[Section]:
     """All sections in document order, with their page ranges.
 
     Chapter and part come from the nearest preceding level-2 and level-1
     bookmarks. Each section's start page is the page carrying its heading; the
-    end page is the next section's start page (inclusive).
+    end page is the next section's start page (inclusive). ``page_cache``,
+    when given, is filled with and read from so this walk and the extraction
+    share loaded pages.
     """
     last_page = doc.page_count - 1
 
@@ -128,7 +166,7 @@ def load_sections(doc: pymupdf.Document) -> list[Section]:
                 )
             )
 
-    loaded: dict[int, Page] = {}
+    loaded: dict[int, Page] = dict(page_cache) if page_cache else {}
 
     def page(index: int) -> Page:
         if index not in loaded:
@@ -165,6 +203,9 @@ def load_sections(doc: pymupdf.Document) -> list[Section]:
                 part_title=part_title,
                 start_page=starts[i],
                 end_page=max(starts[i], end),
+                deleted=heading_is_deleted(page(starts[i]), section_id),
             )
         )
+    if page_cache is not None:
+        page_cache.update(loaded)
     return sections
