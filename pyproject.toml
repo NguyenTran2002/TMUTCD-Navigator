@@ -7,6 +7,8 @@ requires-python = ">=3.13,<3.14"
 dependencies = [
     "fastapi>=0.168.1",
     "httpx>=0.29.0",
+    "numpy>=2.5.5",
+    "openai>=3.72.0",
     "uvicorn[standard]>=0.58.0",
 ]
 
@@ -16,10 +18,17 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.7",
 ]
+tools = [
+    "pymupdf>=2.2",
+]
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
+
+[tool.uv]
+# PyMuPDF (AGPL) is for the offline parsing tools only; the API image installs no default group.
+default-groups = ["dev", "tools"]
 
 [tool.ruff]
 line-length = 100
@@ -32,3 +41,6 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --import-mode=importlib"
+markers = [
+    "needs_manual: reads the pinned manual PDF; skipped when data/manual/ does not hold it",
+]
