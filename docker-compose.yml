@@ -12,7 +12,7 @@ services:
       TMUTCD_DATA_DIR: /app/data
       CHAT_MODE: fake
     env_file:
-      # make up ENV_FILE=../.secrets/tmutcd.env selects the file; .env when unset
+      # make up ENV_FILE=path/to/keys.env selects the env file; .env when unset
       - path: ${ENV_FILE:-.env}
         required: false
     volumes:
